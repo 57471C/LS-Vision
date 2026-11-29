@@ -19,10 +19,10 @@
 //! saved UVC exposure, focus, white balance, and gain on the open device
 //! after the mode is selected and before the first sample. A rejected
 //! control is logged and does not stop the stream. Later changes write
-//! that same handle and do not pause frame delivery. `PylonBackend`
-//! returns "Pylon backend not linked yet" and does not open this reader.
-//! This crate does not link the Pylon SDK. Brightness and contrast are
-//! stored by Settings and are not applied here.
+//! that same handle and do not pause frame delivery. `PylonBackend` loads
+//! the Basler Pylon runtime dynamically via `pylon-shimload` (without
+//! compile-time Pylon SDK linking) and implements [`InspectionCamera`].
+//! Brightness and contrast are stored by Settings and are not applied here.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Sender};
@@ -53,8 +53,6 @@ pub struct ExposureConfig {
     pub auto: bool,
     pub absolute: i32,
 }
-
-const PYLON_NOT_LINKED: &str = "Pylon backend not linked yet";
 
 /// Error string for [`InspectionCamera`] and both backends.
 ///
@@ -157,12 +155,13 @@ impl Default for UvcSettings {
     }
 }
 
-/// Loaded for `camera.type = "pylon"` and not applied yet.
+/// Loaded for `camera.type = "pylon"`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PylonSettings {
     pub exposure_time_us: f32,
     pub gain_db: f32,
     pub pixel_format: String,
+    pub serial: Option<String>,
 }
 
 impl Default for PylonSettings {
@@ -171,6 +170,7 @@ impl Default for PylonSettings {
             exposure_time_us: 15000.0,
             gain_db: 0.0,
             pixel_format: "RGB8".to_string(),
+            serial: None,
         }
     }
 }
@@ -230,52 +230,591 @@ impl InspectionCamera for UvcBackend {
     }
 }
 
-/// Basler cameras will implement [`InspectionCamera`] here.
-/// No Pylon dependency is linked yet. `pylonSettings` is loaded and unused.
+struct PylonSession {
+    camera: pylon_shimload::InstantCamera,
+    grab_result: pylon_shimload::GrabResult,
+    pixel_format: String,
+    fps: FpsMeter,
+}
+
+impl Drop for PylonSession {
+    fn drop(&mut self) {
+        let _ = self.camera.stop_grabbing();
+        let _ = self.camera.close();
+    }
+}
+
+/// Active Basler Pylon camera loaded at runtime through `pylon-shimload`.
 pub struct PylonBackend {
-    #[allow(dead_code)]
-    settings: PylonSettings,
+    index: u32,
+    settings: Mutex<PylonSettings>,
+    session: Mutex<Option<PylonSession>>,
+    applied: Mutex<Option<i32>>,
 }
 
 impl PylonBackend {
-    pub fn new(settings: PylonSettings) -> Self {
-        Self { settings }
+    pub fn new(index: u32, settings: PylonSettings) -> Self {
+        Self {
+            index,
+            settings: Mutex::new(settings),
+            session: Mutex::new(None),
+            applied: Mutex::new(None),
+        }
+    }
+
+    pub fn enumerate_devices() -> Result<Vec<pylon_shimload::DeviceInfo>, CameraError> {
+        pylon_shimload::enumerate_devices()
+            .map_err(|err| format_pylon_error("Could not enumerate Basler Pylon devices", err))
+    }
+
+    pub fn list_indexes() -> Result<Vec<u32>, String> {
+        let devices = Self::enumerate_devices().map_err(String::from)?;
+        Ok((0..devices.len() as u32).collect())
+    }
+
+    fn matches(&self, index: u32, serial: Option<&str>) -> bool {
+        let current = lock(&self.settings);
+        self.index == index && current.serial.as_deref() == serial
+    }
+
+    fn ensure_open(&self) -> Result<(), CameraError> {
+        let mut guard = lock(&self.session);
+        if guard.is_some() {
+            return Ok(());
+        }
+        let settings = lock(&self.settings).clone();
+        let devices = Self::enumerate_devices()?;
+        let device_info = select_pylon_device(&devices, self.index, settings.serial.as_deref())?;
+        let camera = pylon_shimload::create_device(device_info)
+            .map_err(|err| format_pylon_error("Could not open Basler Pylon device", err))?;
+        camera
+            .open()
+            .map_err(|err| format_pylon_error("Could not open Basler Pylon camera", err))?;
+
+        let applied_format = {
+            let node_map = camera
+                .node_map()
+                .map_err(|err| format_pylon_error("Could not read Pylon node map", err))?;
+            let format = apply_pylon_pixel_format(&node_map, &settings.pixel_format)?;
+            if let Err(err) = apply_pylon_exposure(&node_map, f64::from(settings.exposure_time_us), false) {
+                eprintln!("Pylon warning (open exposure): {err}");
+            }
+            if let Err(err) = apply_pylon_gain(&node_map, f64::from(settings.gain_db)) {
+                eprintln!("Pylon warning (open gain): {err}");
+            }
+            format
+        };
+
+        let options = pylon_shimload::GrabOptions::default()
+            .strategy(pylon_shimload::GrabStrategy::LatestImageOnly);
+        camera
+            .start_grabbing(&options)
+            .map_err(|err| format_pylon_error("Could not start Pylon capture", err))?;
+        let grab_result = pylon_shimload::GrabResult::new()
+            .map_err(|err| format_pylon_error("Could not allocate Pylon grab buffer", err))?;
+
+        *guard = Some(PylonSession {
+            camera,
+            grab_result,
+            pixel_format: applied_format,
+            fps: FpsMeter::new(),
+        });
+        Ok(())
+    }
+
+    fn apply_exposure_us(&self, exposure_us: f64, auto: bool) -> Result<f64, CameraError> {
+        self.ensure_open()?;
+        let guard = lock(&self.session);
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| CameraError::from("Pylon camera is not open."))?;
+        let node_map = session
+            .camera
+            .node_map()
+            .map_err(|err| format_pylon_error("Could not read Pylon node map", err))?;
+        apply_pylon_exposure(&node_map, exposure_us, auto)
+    }
+
+    fn apply_gain_db(&self, gain_db: f64) -> Result<f64, CameraError> {
+        self.ensure_open()?;
+        let guard = lock(&self.session);
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| CameraError::from("Pylon camera is not open."))?;
+        let node_map = session
+            .camera
+            .node_map()
+            .map_err(|err| format_pylon_error("Could not read Pylon node map", err))?;
+        apply_pylon_gain(&node_map, gain_db)
+    }
+
+    fn sync_settings(&self, next: &PylonSettings) -> Result<(), CameraError> {
+        let previous = {
+            let mut guard = lock(&self.settings);
+            let prev = guard.clone();
+            *guard = next.clone();
+            prev
+        };
+        let mut session_guard = lock(&self.session);
+        let Some(session) = session_guard.as_mut() else {
+            return Ok(());
+        };
+        if previous.pixel_format != next.pixel_format {
+            let _ = session.camera.stop_grabbing();
+            {
+                let node_map = session
+                    .camera
+                    .node_map()
+                    .map_err(|err| format_pylon_error("Could not read Pylon node map", err))?;
+                session.pixel_format = apply_pylon_pixel_format(&node_map, &next.pixel_format)?;
+            }
+            let options = pylon_shimload::GrabOptions::default()
+                .strategy(pylon_shimload::GrabStrategy::LatestImageOnly);
+            session
+                .camera
+                .start_grabbing(&options)
+                .map_err(|err| format_pylon_error("Could not restart Pylon capture", err))?;
+        }
+        let node_map = session
+            .camera
+            .node_map()
+            .map_err(|err| format_pylon_error("Could not read Pylon node map", err))?;
+        if (previous.exposure_time_us - next.exposure_time_us).abs() > f32::EPSILON {
+            apply_pylon_exposure(&node_map, f64::from(next.exposure_time_us), false)?;
+        }
+        if (previous.gain_db - next.gain_db).abs() > f32::EPSILON {
+            apply_pylon_gain(&node_map, f64::from(next.gain_db))?;
+        }
+        Ok(())
+    }
+
+    fn grab_frame(&mut self) -> Result<Frame, String> {
+        let image = self.capture_frame().map_err(String::from)?;
+        let width = image.width();
+        let height = image.height();
+        let fps = lock(&self.session)
+            .as_ref()
+            .and_then(|session| session.fps.measured(Instant::now()));
+        Ok(Frame {
+            pixels: FrameHandle::owned(image.into_raw()),
+            width,
+            height,
+            format: PixelFormat::Rgb8,
+            fps,
+        })
+    }
+
+    fn modes(&mut self) -> Result<Vec<Mode>, String> {
+        self.ensure_open().map_err(String::from)?;
+        let guard = lock(&self.session);
+        let Some(session) = guard.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let node_map = session
+            .camera
+            .node_map()
+            .map_err(|err| String::from(format_pylon_error("Could not read Pylon node map", err)))?;
+        let width = node_map
+            .integer_node("Width")
+            .and_then(|node| node.value())
+            .ok()
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(0);
+        let height = node_map
+            .integer_node("Height")
+            .and_then(|node| node.value())
+            .ok()
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(0);
+        if width == 0 || height == 0 {
+            return Ok(Vec::new());
+        }
+        let fps = node_map
+            .float_node("ResultingFrameRate")
+            .or_else(|_| node_map.float_node("ResultingFrameRateAbs"))
+            .or_else(|_| node_map.float_node("AcquisitionFrameRate"))
+            .or_else(|_| node_map.float_node("AcquisitionFrameRateAbs"))
+            .and_then(|node| node.value())
+            .ok()
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+            .unwrap_or(30.0);
+        let fps_num = (fps * 1000.0).round().clamp(1.0, u32::MAX as f64) as u32;
+        Ok(vec![Mode {
+            index: self.index,
+            width,
+            height,
+            fps_num,
+            fps_den: 1000,
+            format: PixelFormat::Rgb8,
+        }])
     }
 }
 
 impl InspectionCamera for PylonBackend {
     fn capture_frame(&mut self) -> Result<image::RgbImage, CameraError> {
-        Err(PYLON_NOT_LINKED.into())
+        self.ensure_open()?;
+        let mut guard = lock(&self.session);
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| CameraError::from("Pylon camera is not open."))?;
+        let grabbed = session
+            .camera
+            .retrieve_result(
+                5000,
+                &mut session.grab_result,
+                pylon_shimload::TimeoutHandling::Return,
+            )
+            .map_err(|err| format_pylon_error("Pylon frame grab failed", err))?;
+        if !grabbed {
+            return Err("Timed out waiting for a Basler Pylon frame.".into());
+        }
+        if !session
+            .grab_result
+            .grab_succeeded()
+            .map_err(|err| format_pylon_error("Could not check Pylon grab status", err))?
+        {
+            let code = session.grab_result.error_code().unwrap_or(0);
+            let desc = session
+                .grab_result
+                .error_description()
+                .unwrap_or_else(|_| "Unknown grab error".to_string());
+            return Err(format!("Pylon grab error ({code}): {desc}").into());
+        }
+        let width = session
+            .grab_result
+            .width()
+            .map_err(|err| format_pylon_error("Could not read Pylon frame width", err))?;
+        let height = session
+            .grab_result
+            .height()
+            .map_err(|err| format_pylon_error("Could not read Pylon frame height", err))?;
+        let stride = session.grab_result.stride().unwrap_or(0);
+        let buffer = session
+            .grab_result
+            .buffer()
+            .map_err(|err| format_pylon_error("Could not read Pylon frame buffer", err))?;
+        let rgb = pylon_buffer_to_rgb(buffer, width, height, stride, &session.pixel_format)?;
+        session.fps.note(Instant::now());
+        RgbImage::from_raw(width, height, rgb)
+            .ok_or_else(|| "Could not build the Pylon camera image.".into())
     }
 
-    fn set_exposure(&mut self, _config: &ExposureConfig) -> Result<(), CameraError> {
-        Err(PYLON_NOT_LINKED.into())
+    fn set_exposure(&mut self, config: &ExposureConfig) -> Result<(), CameraError> {
+        let target_us = exposure_config_to_us(config);
+        let applied_us = self.apply_exposure_us(target_us, config.auto)?;
+        lock(&self.settings).exposure_time_us = applied_us as f32;
+        *lock(&self.applied) = Some((applied_us / 100.0).round() as i32);
+        Ok(())
     }
 
-    fn set_gain(&mut self, _gain: f32) -> Result<(), CameraError> {
-        Err(PYLON_NOT_LINKED.into())
+    fn set_gain(&mut self, gain: f32) -> Result<(), CameraError> {
+        if !gain.is_finite() {
+            return Err("Pylon gain must be a finite number.".into());
+        }
+        let applied_db = self.apply_gain_db(f64::from(gain))?;
+        lock(&self.settings).gain_db = applied_db as f32;
+        *lock(&self.applied) = Some(applied_db.round() as i32);
+        Ok(())
     }
 }
 
-/// The backend named by `camera.type`. Pylon is constructed so the trait
-/// stays the only capture surface a later SDK has to fill in. Selecting it
-/// logs once that the backend is not linked. Capture then returns
-/// [`PYLON_NOT_LINKED`] and does not open the Media Foundation stream.
+/// The backend named by `camera.type`.
+#[allow(dead_code)]
 pub fn open_backend(driver: &LoadedCameraDriver) -> Box<dyn InspectionCamera> {
     match driver.kind {
         CameraDriverKind::Uvc => Box::new(UvcBackend::new(driver.device_index, driver.uvc)),
-        CameraDriverKind::Pylon => {
-            log_pylon_unlinked();
-            Box::new(PylonBackend::new(driver.pylon.clone()))
-        }
+        CameraDriverKind::Pylon => Box::new(PylonBackend::new(driver.device_index, driver.pylon.clone())),
     }
 }
 
-fn log_pylon_unlinked() {
-    static LOGGED: OnceLock<()> = OnceLock::new();
-    LOGGED.get_or_init(|| {
-        eprintln!("Pylon backend is selected but not linked.");
-    });
+fn format_pylon_error(context: &str, err: pylon_shimload::PylonError) -> CameraError {
+    match err {
+        pylon_shimload::PylonError::DlOpenFailed { path, source } => CameraError::from(format!(
+            "Could not load Pylon runtime shim ({}): {source}. Install the Basler Pylon runtime and place pylon-cabi.dll on PATH or set PYLON_CABI.",
+            path.to_string_lossy()
+        )),
+        pylon_shimload::PylonError::ShimError(shim_err) => CameraError::from(format!(
+            "Could not initialize Pylon runtime shim: {shim_err:?}"
+        )),
+        other => CameraError::from(format!("{context}: {other}")),
+    }
+}
+
+fn select_pylon_device<'a>(
+    devices: &'a [pylon_shimload::DeviceInfo],
+    index: u32,
+    serial: Option<&str>,
+) -> Result<&'a pylon_shimload::DeviceInfo, CameraError> {
+    if devices.is_empty() {
+        return Err("No Basler Pylon cameras found.".into());
+    }
+    if let Some(serial) = serial.map(str::trim).filter(|s| !s.is_empty()) {
+        for dev in devices {
+            if pylon_shimload::HasProperties::property_value(dev, "SerialNumber")
+                .ok()
+                .as_deref()
+                == Some(serial)
+            {
+                return Ok(dev);
+            }
+        }
+        return Err(format!("Basler Pylon camera with serial {serial} was not found.").into());
+    }
+    devices.get(index as usize).ok_or_else(|| {
+        CameraError::from(format!(
+            "Basler Pylon camera index {index} was not found ({} device(s) available).",
+            devices.len()
+        ))
+    })
+}
+
+fn apply_pylon_pixel_format(
+    node_map: &pylon_shimload::NodeMap<'_>,
+    requested: &str,
+) -> Result<String, CameraError> {
+    let mut enum_node = node_map
+        .enum_node("PixelFormat")
+        .map_err(|err| format_pylon_error("Could not read Pylon PixelFormat", err))?;
+    if let Err(err) = enum_node.set_value(requested) {
+        let current = enum_node
+            .value()
+            .map_err(|_| format_pylon_error("Could not set Pylon PixelFormat", err.clone()))?;
+        eprintln!(
+            "Pylon warning: camera rejected PixelFormat '{requested}' ({err}); using '{current}'."
+        );
+        return Ok(current);
+    }
+    Ok(enum_node
+        .value()
+        .unwrap_or_else(|_| requested.to_string()))
+}
+
+fn apply_pylon_exposure(
+    node_map: &pylon_shimload::NodeMap<'_>,
+    exposure_us: f64,
+    auto: bool,
+) -> Result<f64, CameraError> {
+    if let Ok(mut auto_node) = node_map.enum_node("ExposureAuto") {
+        let mode = if auto { "Continuous" } else { "Off" };
+        if let Err(err) = auto_node.set_value(mode) {
+            eprintln!("Pylon warning: could not set ExposureAuto={mode}: {err}");
+        }
+    }
+    if auto {
+        if let Ok(node) = node_map
+            .float_node("ExposureTime")
+            .or_else(|_| node_map.float_node("ExposureTimeAbs"))
+            && let Ok(value) = node.value()
+        {
+            return Ok(value);
+        }
+        return Ok(exposure_us);
+    }
+    let mut node = node_map
+        .float_node("ExposureTime")
+        .or_else(|_| node_map.float_node("ExposureTimeAbs"))
+        .map_err(|err| format_pylon_error("Could not access Pylon exposure", err))?;
+    let clamped = match (node.min(), node.max()) {
+        (Ok(min), Ok(max)) if min <= max => exposure_us.clamp(min, max),
+        _ => exposure_us,
+    };
+    node.set_value(clamped)
+        .map_err(|err| format_pylon_error("Could not set Pylon exposure", err))?;
+    Ok(node.value().unwrap_or(clamped))
+}
+
+fn apply_pylon_gain(
+    node_map: &pylon_shimload::NodeMap<'_>,
+    gain_db: f64,
+) -> Result<f64, CameraError> {
+    if let Ok(mut auto_node) = node_map.enum_node("GainAuto")
+        && let Err(err) = auto_node.set_value("Off")
+    {
+        eprintln!("Pylon warning: could not set GainAuto=Off: {err}");
+    }
+    if let Ok(mut node) = node_map.float_node("Gain") {
+        let clamped = match (node.min(), node.max()) {
+            (Ok(min), Ok(max)) if min <= max => gain_db.clamp(min, max),
+            _ => gain_db,
+        };
+        node.set_value(clamped)
+            .map_err(|err| format_pylon_error("Could not set Pylon gain", err))?;
+        return Ok(node.value().unwrap_or(clamped));
+    }
+    let mut raw_node = node_map
+        .integer_node("GainRaw")
+        .map_err(|err| format_pylon_error("Could not access Pylon gain", err))?;
+    let target = gain_db.round() as i64;
+    let clamped = match (raw_node.min(), raw_node.max()) {
+        (Ok(min), Ok(max)) if min <= max => target.clamp(min, max),
+        _ => target,
+    };
+    raw_node
+        .set_value(clamped)
+        .map_err(|err| format_pylon_error("Could not set Pylon GainRaw", err))?;
+    Ok(raw_node.value().unwrap_or(clamped) as f64)
+}
+
+fn exposure_config_to_us(config: &ExposureConfig) -> f64 {
+    if config.absolute > 0 {
+        f64::from(config.absolute) * 100.0
+    } else if config.absolute < 0 {
+        2.0_f64.powi(config.absolute) * 1_000_000.0
+    } else {
+        1_000.0
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BayerPattern {
+    Rg,
+    Bg,
+    Gr,
+    Gb,
+}
+
+fn bayer_color(pattern: BayerPattern, x: usize, y: usize) -> u8 {
+    match (pattern, y & 1, x & 1) {
+        (BayerPattern::Rg, 0, 0) => 0,
+        (BayerPattern::Rg, 0, 1) => 1,
+        (BayerPattern::Rg, 1, 0) => 1,
+        (BayerPattern::Rg, 1, 1) => 2,
+        (BayerPattern::Bg, 0, 0) => 2,
+        (BayerPattern::Bg, 0, 1) => 1,
+        (BayerPattern::Bg, 1, 0) => 1,
+        (BayerPattern::Bg, 1, 1) => 0,
+        (BayerPattern::Gr, 0, 0) => 1,
+        (BayerPattern::Gr, 0, 1) => 0,
+        (BayerPattern::Gr, 1, 0) => 2,
+        (BayerPattern::Gr, 1, 1) => 1,
+        (BayerPattern::Gb, 0, 0) => 1,
+        (BayerPattern::Gb, 0, 1) => 2,
+        (BayerPattern::Gb, 1, 0) => 0,
+        (BayerPattern::Gb, 1, 1) => 1,
+        _ => unreachable!(),
+    }
+}
+
+fn pylon_buffer_to_rgb(
+    buffer: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    pixel_format: &str,
+) -> Result<Vec<u8>, CameraError> {
+    if width == 0 || height == 0 {
+        return Err("Pylon frame has empty dimensions.".into());
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let out_len = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| CameraError::from("Pylon frame dimensions overflow."))?;
+    let mut rgb = vec![0_u8; out_len];
+
+    match pixel_format {
+        "RGB8" | "RGB8Packed" => {
+            let row_bytes = w * 3;
+            let src_stride = stride.max(row_bytes);
+            if buffer.len() < src_stride.saturating_mul(h.saturating_sub(1)) + row_bytes {
+                return Err("Pylon RGB8 buffer is shorter than expected.".into());
+            }
+            for y in 0..h {
+                let src_start = y * src_stride;
+                let dst_start = y * row_bytes;
+                rgb[dst_start..dst_start + row_bytes]
+                    .copy_from_slice(&buffer[src_start..src_start + row_bytes]);
+            }
+        }
+        "BGR8" | "BGR8Packed" => {
+            let row_bytes = w * 3;
+            let src_stride = stride.max(row_bytes);
+            if buffer.len() < src_stride.saturating_mul(h.saturating_sub(1)) + row_bytes {
+                return Err("Pylon BGR8 buffer is shorter than expected.".into());
+            }
+            for y in 0..h {
+                let src_row = &buffer[y * src_stride..y * src_stride + row_bytes];
+                let dst_row = &mut rgb[y * row_bytes..y * row_bytes + row_bytes];
+                for x in 0..w {
+                    let i = x * 3;
+                    dst_row[i] = src_row[i + 2];
+                    dst_row[i + 1] = src_row[i + 1];
+                    dst_row[i + 2] = src_row[i];
+                }
+            }
+        }
+        "Mono8" => {
+            let src_stride = stride.max(w);
+            if buffer.len() < src_stride.saturating_mul(h.saturating_sub(1)) + w {
+                return Err("Pylon Mono8 buffer is shorter than expected.".into());
+            }
+            for y in 0..h {
+                let src_row = &buffer[y * src_stride..y * src_stride + w];
+                let dst_row = &mut rgb[y * w * 3..(y + 1) * w * 3];
+                for (x, &g) in src_row.iter().enumerate() {
+                    let i = x * 3;
+                    dst_row[i] = g;
+                    dst_row[i + 1] = g;
+                    dst_row[i + 2] = g;
+                }
+            }
+        }
+        "BayerRG8" | "BayerBG8" | "BayerGR8" | "BayerGB8" => {
+            let pattern = match pixel_format {
+                "BayerRG8" => BayerPattern::Rg,
+                "BayerBG8" => BayerPattern::Bg,
+                "BayerGR8" => BayerPattern::Gr,
+                "BayerGB8" => BayerPattern::Gb,
+                _ => unreachable!(),
+            };
+            let src_stride = stride.max(w);
+            if buffer.len() < src_stride.saturating_mul(h.saturating_sub(1)) + w {
+                return Err(format!("Pylon {pixel_format} buffer is shorter than expected.").into());
+            }
+            let sample = |x: usize, y: usize| -> u16 {
+                u16::from(buffer[y * src_stride + x])
+            };
+            for y in 0..h {
+                let ym = y.saturating_sub(1);
+                let yp = (y + 1).min(h - 1);
+                for x in 0..w {
+                    let xm = x.saturating_sub(1);
+                    let xp = (x + 1).min(w - 1);
+                    let (r, g, b) = match bayer_color(pattern, x, y) {
+                        0 => (
+                            sample(x, y),
+                            (sample(xm, y) + sample(xp, y) + sample(x, ym) + sample(x, yp)) / 4,
+                            (sample(xm, ym) + sample(xp, ym) + sample(xm, yp) + sample(xp, yp)) / 4,
+                        ),
+                        2 => (
+                            (sample(xm, ym) + sample(xp, ym) + sample(xm, yp) + sample(xp, yp)) / 4,
+                            (sample(xm, y) + sample(xp, y) + sample(x, ym) + sample(x, yp)) / 4,
+                            sample(x, y),
+                        ),
+                        _ => {
+                            let h_is_red = bayer_color(pattern, x ^ 1, y) == 0;
+                            let h_avg = (sample(xm, y) + sample(xp, y)) / 2;
+                            let v_avg = (sample(x, ym) + sample(x, yp)) / 2;
+                            if h_is_red {
+                                (h_avg, sample(x, y), v_avg)
+                            } else {
+                                (v_avg, sample(x, y), h_avg)
+                            }
+                        }
+                    };
+                    let i = (y * w + x) * 3;
+                    rgb[i] = r as u8;
+                    rgb[i + 1] = g as u8;
+                    rgb[i + 2] = b as u8;
+                }
+            }
+        }
+        other => {
+            return Err(format!("Unsupported Pylon pixel format: {other}").into());
+        }
+    }
+    Ok(rgb)
 }
 
 struct Frame {
@@ -286,10 +825,9 @@ struct Frame {
     fps: Option<f32>,
 }
 
-/// One sample. Owned bytes are the test path. On Windows the camera path
-/// holds the Media Foundation buffer and locks it only while encoding.
+/// One sample. Owned bytes are used for Pylon frames and tests. On Windows
+/// the UVC path holds the Media Foundation buffer and locks it only while encoding.
 enum FrameKind {
-    #[cfg(test)]
     Owned(Vec<u8>),
     #[cfg(windows)]
     Media(session::MediaFrame),
@@ -301,7 +839,6 @@ struct FrameHandle {
 }
 
 impl FrameHandle {
-    #[cfg(test)]
     fn owned(bytes: Vec<u8>) -> Self {
         Self {
             kind: Arc::new(FrameKind::Owned(bytes)),
@@ -324,7 +861,6 @@ impl FrameHandle {
     /// when this returns, and a second caller waits until then.
     fn with_pixels<R>(&self, use_pixels: impl FnOnce(&[u8]) -> R) -> Result<R, String> {
         match self.kind.as_ref() {
-            #[cfg(test)]
             FrameKind::Owned(bytes) => Ok(use_pixels(bytes)),
             #[cfg(windows)]
             FrameKind::Media(frame) => frame.with_pixels(use_pixels),
@@ -391,6 +927,10 @@ enum Job {
         gain: f32,
         reply: Sender<Result<i32, String>>,
     },
+    PylonSettings {
+        settings: PylonSettings,
+        reply: Sender<Result<(), String>>,
+    },
 }
 
 static JOBS: OnceLock<Sender<Job>> = OnceLock::new();
@@ -408,7 +948,17 @@ fn jobs() -> &'static Sender<Job> {
 fn camera_loop(incoming: mpsc::Receiver<Job>) {
     let ready = session::startup();
     let mut open: Option<session::Device> = None;
+    let mut pylon_open: Option<PylonBackend> = None;
     while let Ok(job) = incoming.recv() {
+        let driver = loaded_driver();
+        if driver.kind == CameraDriverKind::Pylon {
+            if let Some(mut previous) = open.take() {
+                previous.shutdown();
+            }
+            handle_pylon_job(&mut pylon_open, &driver, job);
+            continue;
+        }
+        pylon_open.take();
         if let Err(ref message) = ready {
             let message = message.clone();
             match job {
@@ -429,6 +979,9 @@ fn camera_loop(incoming: mpsc::Receiver<Job>) {
                 }
                 Job::Gain { reply, .. } => {
                     let _ = reply.send(Err(message));
+                }
+                Job::PylonSettings { reply, .. } => {
+                    let _ = reply.send(Ok(()));
                 }
             }
             continue;
@@ -465,12 +1018,110 @@ fn camera_loop(incoming: mpsc::Receiver<Job>) {
             Job::Gain { index, gain, reply } => {
                 let _ = reply.send(apply_gain_job(&mut open, index, gain));
             }
+            Job::PylonSettings { reply, .. } => {
+                let _ = reply.send(Ok(()));
+            }
         }
     }
+    pylon_open.take();
     if let Some(mut device) = open.take() {
         device.shutdown();
     }
     session::shutdown_platform();
+}
+
+fn ensure_pylon_open<'a>(
+    pylon_open: &'a mut Option<PylonBackend>,
+    index: u32,
+    settings: &PylonSettings,
+) -> Result<&'a mut PylonBackend, String> {
+    let keep = pylon_open
+        .as_ref()
+        .is_some_and(|backend| backend.matches(index, settings.serial.as_deref()));
+    if !keep {
+        *pylon_open = None;
+        let backend = PylonBackend::new(index, settings.clone());
+        backend.ensure_open().map_err(String::from)?;
+        *pylon_open = Some(backend);
+    } else if let Some(backend) = pylon_open.as_ref() {
+        backend.sync_settings(settings).map_err(String::from)?;
+    }
+    Ok(pylon_open.as_mut().expect("pylon backend opened"))
+}
+
+fn handle_pylon_job(
+    pylon_open: &mut Option<PylonBackend>,
+    driver: &LoadedCameraDriver,
+    job: Job,
+) {
+    match job {
+        Job::List(reply) => {
+            let _ = reply.send(PylonBackend::list_indexes());
+        }
+        Job::Modes { index, reply } => {
+            let result = ensure_pylon_open(pylon_open, index, &driver.pylon)
+                .and_then(|backend| backend.modes());
+            if result.is_err() {
+                *pylon_open = None;
+            }
+            let _ = reply.send(result);
+        }
+        Job::Grab {
+            index,
+            still: _,
+            reply,
+        } => {
+            let result = ensure_pylon_open(pylon_open, index, &driver.pylon)
+                .and_then(|backend| backend.grab_frame());
+            if result.is_err() {
+                *pylon_open = None;
+            }
+            let _ = reply.send(result);
+        }
+        Job::Focus {
+            index,
+            request,
+            reply,
+        } => {
+            let (auto, focus_abs) = match request {
+                FocusRequest::Auto => (true, None),
+                FocusRequest::Manual(value) => (false, Some(value as i32)),
+            };
+            let result = ensure_pylon_open(pylon_open, index, &driver.pylon).and_then(|backend| {
+                backend.set_focus(auto, focus_abs).map_err(String::from)
+            });
+            let _ = reply.send(result);
+        }
+        Job::Exposure {
+            index,
+            auto,
+            absolute,
+            reply,
+        } => {
+            let result = ensure_pylon_open(pylon_open, index, &driver.pylon).and_then(|backend| {
+                backend
+                    .set_exposure(&ExposureConfig { auto, absolute })
+                    .map_err(String::from)?;
+                Ok(lock(&backend.applied).unwrap_or(absolute))
+            });
+            let _ = reply.send(result);
+        }
+        Job::Gain { index, gain, reply } => {
+            let result = ensure_pylon_open(pylon_open, index, &driver.pylon).and_then(|backend| {
+                backend.set_gain(gain).map_err(String::from)?;
+                Ok(lock(&backend.applied).unwrap_or_else(|| gain.round() as i32))
+            });
+            let _ = reply.send(result);
+        }
+        Job::PylonSettings { settings, reply } => {
+            let result = if let Some(backend) = pylon_open.as_ref() {
+                backend.sync_settings(&settings).map_err(String::from)
+            } else {
+                Ok(())
+            };
+            let _ = reply.send(result);
+        }
+    }
 }
 
 #[tauri::command]
@@ -649,7 +1300,30 @@ pub fn set_camera_exposure(index: Option<u32>, exposure_absolute: i32) -> Result
     if !(-13..=20_000).contains(&exposure_absolute) {
         return Ok(fail("Exposure must be from -13 to 20000."));
     }
-    let mut backend = UvcBackend::new(index, loaded_driver().uvc);
+    let driver = loaded_driver();
+    if driver.kind == CameraDriverKind::Pylon {
+        let applied = match apply_exposure(index, false, exposure_absolute) {
+            Ok(applied) => applied,
+            Err(message) => return Ok(fail(&message)),
+        };
+        let exposure_us = exposure_config_to_us(&ExposureConfig {
+            auto: false,
+            absolute: exposure_absolute,
+        }) as f32;
+        if let Err(message) = remember_pylon(|settings| {
+            settings.insert("exposureTimeUs".to_string(), json!(exposure_us));
+        }) {
+            return Ok(fail(&message));
+        }
+        return Ok(json!({
+            "status": "pass",
+            "index": index,
+            "exposureAbsolute": exposure_absolute,
+            "autoExposure": false,
+            "applied": applied,
+        }));
+    }
+    let mut backend = UvcBackend::new(index, driver.uvc);
     if let Err(error) = backend.set_exposure(&ExposureConfig {
         auto: false,
         absolute: exposure_absolute,
@@ -678,7 +1352,26 @@ pub fn set_camera_gain(index: Option<u32>, gain: f32) -> Result<Value, String> {
     if !gain.is_finite() || !(0.0..=255.0).contains(&gain) {
         return Ok(fail("Gain must be from 0 to 255."));
     }
-    let mut backend = UvcBackend::new(index, loaded_driver().uvc);
+    let driver = loaded_driver();
+    if driver.kind == CameraDriverKind::Pylon {
+        let gain_db = gain.clamp(0.0, 48.0);
+        let applied = match apply_gain(index, gain_db) {
+            Ok(applied) => applied,
+            Err(message) => return Ok(fail(&message)),
+        };
+        if let Err(message) = remember_pylon(|settings| {
+            settings.insert("gainDb".to_string(), json!(gain_db));
+        }) {
+            return Ok(fail(&message));
+        }
+        return Ok(json!({
+            "status": "pass",
+            "index": index,
+            "gain": json_gain(gain_db),
+            "applied": applied,
+        }));
+    }
+    let mut backend = UvcBackend::new(index, driver.uvc);
     if let Err(error) = backend.set_gain(gain) {
         return Ok(fail(error.as_str()));
     }
@@ -691,6 +1384,47 @@ pub fn set_camera_gain(index: Option<u32>, gain: f32) -> Result<Value, String> {
         "gain": json_gain(gain),
         "applied": backend.applied(),
     }))
+}
+
+/// Apply `pylonSettings` to an open Pylon stream without restarting it
+/// (unless `pixelFormat` changed). Safe when no Pylon camera is open yet.
+#[tauri::command]
+pub fn apply_pylon_settings(
+    exposure_time_us: f32,
+    gain_db: f32,
+    pixel_format: String,
+) -> Result<Value, String> {
+    if !exposure_time_us.is_finite() || !(1.0..=1_000_000.0).contains(&exposure_time_us) {
+        return Ok(fail("Pylon exposure time must be from 1 to 1000000 µs."));
+    }
+    if !gain_db.is_finite() || !(0.0..=48.0).contains(&gain_db) {
+        return Ok(fail("Pylon gain must be from 0 to 48 dB."));
+    }
+    let pixel_format = pixel_format.trim().to_string();
+    if pixel_format.is_empty() || pixel_format.len() > 32 {
+        return Ok(fail("Choose a valid Pylon pixel format."));
+    }
+    let mut settings = loaded_driver().pylon;
+    settings.exposure_time_us = exposure_time_us;
+    settings.gain_db = gain_db;
+    settings.pixel_format = pixel_format.clone();
+    let (tx, rx) = mpsc::channel();
+    jobs()
+        .send(Job::PylonSettings {
+            settings,
+            reply: tx,
+        })
+        .map_err(|_| "Camera thread stopped.".to_string())?;
+    match rx.recv() {
+        Ok(Ok(())) => Ok(json!({
+            "status": "pass",
+            "exposureTimeUs": exposure_time_us,
+            "gainDb": gain_db,
+            "pixelFormat": pixel_format,
+        })),
+        Ok(Err(message)) => Ok(fail(&message)),
+        Err(_) => Err("Camera thread stopped.".to_string()),
+    }
 }
 
 /// A frame ready to encode, or the command result to return immediately.
@@ -758,7 +1492,6 @@ fn snapshot_body(frame: &Frame, jpeg: &[u8], width: u32, height: u32) -> Value {
 }
 
 fn modes_for(open: &mut Option<session::Device>, index: u32) -> Result<Vec<Mode>, String> {
-    refuse_unlinked_pylon(open)?;
     if let Some(device) = open.as_ref()
         && device.index() == index
     {
@@ -774,7 +1507,6 @@ fn modes_for(open: &mut Option<session::Device>, index: u32) -> Result<Vec<Mode>
 }
 
 fn grab(open: &mut Option<session::Device>, index: u32, still: bool) -> Result<Frame, String> {
-    refuse_unlinked_pylon(open)?;
     let opened = ensure_device(open, index)?;
     if opened {
         apply_open_controls(open);
@@ -841,20 +1573,6 @@ fn apply_device_controls(device: &session::Device, phase: &str) {
     }
 }
 
-/// `camera.type` of `pylon` constructs the stub and returns its error.
-/// The Media Foundation device is shut down and is not opened again.
-fn refuse_unlinked_pylon(open: &mut Option<session::Device>) -> Result<(), String> {
-    let driver = loaded_driver();
-    if driver.kind != CameraDriverKind::Pylon {
-        return Ok(());
-    }
-    if let Some(mut previous) = open.take() {
-        previous.shutdown();
-    }
-    let mut backend = open_backend(&driver);
-    backend.capture_frame().map(|_| ()).map_err(String::from)
-}
-
 fn submit_focus(index: u32, request: FocusRequest) -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
     jobs()
@@ -901,7 +1619,6 @@ fn apply_exposure_job(
     auto: bool,
     absolute: i32,
 ) -> Result<i32, String> {
-    refuse_unlinked_pylon(open)?;
     let opened = ensure_device(open, index)?;
     if opened {
         apply_open_controls(open);
@@ -919,7 +1636,6 @@ fn apply_gain_job(
     index: u32,
     gain: f32,
 ) -> Result<i32, String> {
-    refuse_unlinked_pylon(open)?;
     let opened = ensure_device(open, index)?;
     if opened {
         apply_open_controls(open);
@@ -937,7 +1653,6 @@ fn apply_focus(
     index: u32,
     request: FocusRequest,
 ) -> Result<(), String> {
-    refuse_unlinked_pylon(open)?;
     let opened = ensure_device(open, index)?;
     if opened {
         apply_open_controls(open);
@@ -1083,6 +1798,12 @@ fn read_pylon_settings(value: Option<&Value>) -> PylonSettings {
         .filter(|text| !text.is_empty() && text.len() <= 32)
         .unwrap_or(defaults.pixel_format.as_str())
         .to_string();
+    let serial = value
+        .get("serial")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && text.len() <= 64)
+        .map(str::to_string);
     PylonSettings {
         exposure_time_us: f32_field(
             value,
@@ -1093,6 +1814,7 @@ fn read_pylon_settings(value: Option<&Value>) -> PylonSettings {
         ),
         gain_db: f32_field(value, "gainDb", defaults.gain_db, 0.0, 48.0),
         pixel_format,
+        serial,
     }
 }
 
@@ -1244,6 +1966,36 @@ fn remember_uvc_gain(gain: f32) -> Result<(), String> {
     remember_uvc(|settings| {
         settings.insert("gain".to_string(), json_gain(gain));
     })
+}
+
+fn remember_pylon(update: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Result<(), String> {
+    let root = local_config::project_root()?;
+    let mut config = local_config::load_document(&root)?;
+    {
+        let Some(document) = config.as_object_mut() else {
+            return Err("Config must be a JSON object.".to_string());
+        };
+        if document
+            .get("camera")
+            .is_some_and(|camera| !camera.is_object())
+        {
+            return Err("Camera settings must be a JSON object.".to_string());
+        }
+        let camera = document
+            .entry("camera")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .expect("camera object");
+        let _ = uvc_object_mut(camera);
+        let settings = camera
+            .entry("pylonSettings")
+            .or_insert_with(default_pylon_value);
+        if !settings.is_object() {
+            *settings = default_pylon_value();
+        }
+        update(settings.as_object_mut().expect("pylon settings"));
+    }
+    local_config::save_document(&root, &config)
 }
 
 fn remember_uvc(update: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Result<(), String> {
@@ -1535,6 +2287,7 @@ enum PixelFormat {
     Nv12,
     Yuy2,
     Rgb24,
+    Rgb8,
 }
 
 impl PixelFormat {
@@ -1544,6 +2297,7 @@ impl PixelFormat {
             Self::Nv12 => "NV12",
             Self::Yuy2 => "YUY2",
             Self::Rgb24 => "RGB24",
+            Self::Rgb8 => "RGB8",
         }
     }
 
@@ -1553,7 +2307,7 @@ impl PixelFormat {
             Self::Nv12 => 3,
             Self::Mjpeg => 2,
             Self::Yuy2 => 1,
-            Self::Rgb24 => 0,
+            Self::Rgb24 | Self::Rgb8 => 0,
         }
     }
 }
@@ -1745,6 +2499,17 @@ impl FpsMeter {
     }
 }
 
+fn copy_rgb8(bytes: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let need = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| "Could not decode the camera frame.".to_string())?;
+    if width == 0 || height == 0 || bytes.len() < need {
+        return Err("Could not decode the camera frame.".to_string());
+    }
+    Ok(bytes[..need].to_vec())
+}
+
 fn rgb_frame(bytes: &[u8], mode: Mode) -> Result<(Vec<u8>, u32, u32), String> {
     match mode.format {
         PixelFormat::Mjpeg => mjpeg_to_rgb(bytes),
@@ -1763,6 +2528,11 @@ fn rgb_frame(bytes: &[u8], mode: Mode) -> Result<(Vec<u8>, u32, u32), String> {
             mode.width,
             mode.height,
         )),
+        PixelFormat::Rgb8 => Ok((
+            copy_rgb8(bytes, mode.width, mode.height)?,
+            mode.width,
+            mode.height,
+        )),
     }
 }
 
@@ -1778,6 +2548,11 @@ fn encode_frame(bytes: &[u8], mode: Mode) -> Result<Vec<u8>, String> {
         PixelFormat::Nv12 => return nv12_to_jpeg(bytes, mode.width, mode.height),
         PixelFormat::Rgb24 => (
             bgr_to_rgb(bytes, mode.width, mode.height)?,
+            mode.width,
+            mode.height,
+        ),
+        PixelFormat::Rgb8 => (
+            copy_rgb8(bytes, mode.width, mode.height)?,
             mode.width,
             mode.height,
         ),
@@ -1832,6 +2607,11 @@ fn encode_preview(bytes: &[u8], mode: Mode) -> Result<(Vec<u8>, u32, u32), Strin
         ),
         PixelFormat::Rgb24 => (
             bgr_to_rgb(bytes, mode.width, mode.height)?,
+            mode.width,
+            mode.height,
+        ),
+        PixelFormat::Rgb8 => (
+            copy_rgb8(bytes, mode.width, mode.height)?,
             mode.width,
             mode.height,
         ),
@@ -4222,21 +5002,104 @@ mod tests {
         assert!(uvc_controls_for_open(&pylon, None).is_none());
         let mut backend = open_backend(&pylon);
         let missing = backend.capture_frame().unwrap_err();
-        assert_eq!(missing, "Pylon backend not linked yet");
+        assert!(
+            missing.as_str().contains("Pylon") || missing.as_str().contains("Basler"),
+            "unexpected capture error: {missing}"
+        );
         let exposure = ExposureConfig {
             auto: false,
             absolute: 156,
         };
-        assert_eq!(
-            backend.set_exposure(&exposure).unwrap_err(),
-            "Pylon backend not linked yet"
+        let exp_err = backend.set_exposure(&exposure).unwrap_err();
+        assert!(
+            exp_err.as_str().contains("Pylon") || exp_err.as_str().contains("Basler"),
+            "unexpected exposure error: {exp_err}"
         );
-        assert_eq!(
-            backend.set_gain(0.0).unwrap_err(),
-            "Pylon backend not linked yet"
+        let gain_err = backend.set_gain(0.0).unwrap_err();
+        assert!(
+            gain_err.as_str().contains("Pylon") || gain_err.as_str().contains("Basler"),
+            "unexpected gain error: {gain_err}"
         );
         assert!(backend.set_focus(false, Some(25)).is_ok());
         assert!(backend.set_white_balance(false, Some(4500)).is_ok());
+    }
+
+    #[test]
+    fn pylon_buffer_converts_supported_formats_to_rgb() {
+        // RGB8 with row stride padding
+        let rgb8 = vec![10, 20, 30, 40, 50, 60, 99, 99, 1, 2, 3, 4, 5, 6, 88, 88];
+        let converted = pylon_buffer_to_rgb(&rgb8, 2, 2, 8, "RGB8").unwrap();
+        assert_eq!(converted, vec![10, 20, 30, 40, 50, 60, 1, 2, 3, 4, 5, 6]);
+
+        // BGR8 swaps R and B
+        let bgr8 = vec![30, 20, 10, 60, 50, 40];
+        assert_eq!(
+            pylon_buffer_to_rgb(&bgr8, 2, 1, 6, "BGR8").unwrap(),
+            vec![10, 20, 30, 40, 50, 60]
+        );
+
+        // Mono8 expands grayscale to R=G=B
+        let mono = vec![12, 240];
+        assert_eq!(
+            pylon_buffer_to_rgb(&mono, 2, 1, 2, "Mono8").unwrap(),
+            vec![12, 12, 12, 240, 240, 240]
+        );
+
+        // BayerRG8 demosaics cleanly without panicking on 2x2
+        let bayer = vec![200, 100, 100, 50];
+        let debayered = pylon_buffer_to_rgb(&bayer, 2, 2, 2, "BayerRG8").unwrap();
+        assert_eq!(debayered.len(), 12);
+        assert_eq!(debayered[0], 200);
+        assert_eq!(debayered[11], 50);
+
+        assert!(pylon_buffer_to_rgb(&rgb8, 2, 2, 6, "YUV422Packed").is_err());
+    }
+
+    #[test]
+    fn rgb8_frame_encodes_and_scales_for_preview() {
+        let width = 1920_u32;
+        let height = 1080_u32;
+        let bytes = vec![128_u8; (width * height * 3) as usize];
+        let mode = Mode {
+            index: 0,
+            width,
+            height,
+            fps_num: 30_000,
+            fps_den: 1000,
+            format: PixelFormat::Rgb8,
+        };
+        let (rgb, w, h) = rgb_frame(&bytes, mode).unwrap();
+        assert_eq!((w, h), (1920, 1080));
+        assert_eq!(rgb.len(), bytes.len());
+
+        let (jpeg, pw, ph) = encode_preview(&bytes, mode).unwrap();
+        assert_eq!((pw, ph), (1280, 720));
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+    }
+
+    #[test]
+    fn pylon_settings_parse_serial_and_clamp_ranges() {
+        let parsed = read_pylon_settings(Some(&json!({
+            "exposureTimeUs": 25000.0,
+            "gainDb": 6.5,
+            "pixelFormat": "BayerRG8",
+            "serial": " 40123456 "
+        })));
+        assert!((parsed.exposure_time_us - 25000.0).abs() < f32::EPSILON);
+        assert!((parsed.gain_db - 6.5).abs() < f32::EPSILON);
+        assert_eq!(parsed.pixel_format, "BayerRG8");
+        assert_eq!(parsed.serial.as_deref(), Some("40123456"));
+
+        let fallback = read_pylon_settings(Some(&json!({
+            "exposureTimeUs": -10.0,
+            "gainDb": 99.0,
+            "pixelFormat": "",
+            "serial": "   "
+        })));
+        assert!((fallback.exposure_time_us - 15000.0).abs() < f32::EPSILON);
+        assert!((fallback.gain_db - 0.0).abs() < f32::EPSILON);
+        assert_eq!(fallback.pixel_format, "RGB8");
+        assert!(fallback.serial.is_none());
     }
 
     #[test]

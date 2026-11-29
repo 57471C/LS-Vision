@@ -52,15 +52,55 @@ export function defaultUvcSettings(): UvcSettings {
 	};
 }
 
-export function defaultPylonSettings(): {
+export type CameraDriverType = "uvc" | "pylon";
+
+export type PylonSettings = {
 	exposureTimeUs: number;
 	gainDb: number;
 	pixelFormat: string;
-} {
+};
+
+export function defaultPylonSettings(): PylonSettings {
 	return {
 		exposureTimeUs: 15000,
 		gainDb: 0,
 		pixelFormat: "RGB8",
+	};
+}
+
+function floatField(
+	value: unknown,
+	fallback: number,
+	min: number,
+	max: number,
+): number {
+	if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+	if (value < min || value > max) return fallback;
+	return value;
+}
+
+export function readCameraType(camera: unknown): CameraDriverType {
+	const raw = objectField(camera).type;
+	return raw === "pylon" ? "pylon" : "uvc";
+}
+
+export function readPylonSettings(camera: unknown): PylonSettings {
+	const defaults = defaultPylonSettings();
+	const data = objectField(objectField(camera).pylonSettings);
+	const rawFormat =
+		typeof data.pixelFormat === "string" ? data.pixelFormat.trim() : "";
+	return {
+		exposureTimeUs: floatField(
+			data.exposureTimeUs,
+			defaults.exposureTimeUs,
+			1,
+			1_000_000,
+		),
+		gainDb: floatField(data.gainDb, defaults.gainDb, 0, 48),
+		pixelFormat:
+			rawFormat.length > 0 && rawFormat.length <= 32
+				? rawFormat
+				: defaults.pixelFormat,
 	};
 }
 
