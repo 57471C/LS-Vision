@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0
+
+- Added runtime-loaded Basler Pylon camera backend (`PylonBackend`) via `pylon-shimload` (no compile-time Pylon SDK linking), supporting device enumeration, index or optional serial selection, `RGB8`/`BGR8`/`Mono8`/`Bayer*8` conversion, and live exposure and gain updates.
+- Added **Settings > Camera > Camera type** (`UVC` / `Basler Pylon`) dropdown and conditional `pylonSettings` controls (`exposureTimeUs`, `gainDb`, `pixelFormat`).
+- Bundled Basler Pylon runtime DLLs (`pylon/*.dll`) beside `ls-vision.exe` in the NSIS installer.
+
 ## 0.5.4
 
 - The installer places `opencv_world` next to `ls-vision.exe`, so metrology runs on an installed camera snapshot the same way it runs on a still image. A skip or result line is also written to the operator console.

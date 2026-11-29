@@ -11,7 +11,7 @@
 
 ## Modes
 
-Camera modes come from the device (Media Foundation). A newly attached camera lists the modes that device reports. Settings stores focus, brightness, and contrast. Brightness and contrast are saved with the camera and are not sent to it. The preview sets UVC exposure, gain, and focus on the open camera. Auto on the focus bar returns the camera to autofocus and clears the saved manual value.
+Camera modes come from the device (Media Foundation). A newly attached camera lists the modes that device reports. Settings stores focus, brightness, and contrast. Brightness and contrast are saved with the camera and are not sent to it. The preview sets UVC exposure, gain, and focus on the open camera. Auto on the focus bar returns the camera to autofocus and clears the saved manual value. When `camera.type` is `pylon`, the camera uses `pylon-shimload` at runtime (no compile-time Pylon SDK link), applies `pylonSettings` on open and live without restarting the stream for exposure/gain, and feeds the same preview and full-resolution snapshot pipeline.
 
 ## Settings preview
 

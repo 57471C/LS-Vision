@@ -4,6 +4,7 @@ Settings are stored in the `app_config` table of the results database (`results/
 
 ## Camera
 
+- **Camera type**: choose `UVC` (default) or `Basler Pylon`. When `Basler Pylon` is selected, `pylonSettings` controls (**Exposure time (µs)**, **Gain (dB)**, and **Pixel format**) appear and apply live on open Pylon streams.
 - Select the camera and its mode.
 - **Display FPS**: 15, 20, 25, or 30. This is how often the preview canvas asks for a new JPEG. Capture stays at the camera's selected mode.
 - Preview JPEGs fit in 1280×720. Snapshots used for barcode decode and detection stay full resolution.

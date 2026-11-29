@@ -2677,7 +2677,7 @@ dependencies = [
 
 [[package]]
 name = "ls-vision"
-version = "0.5.4"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
