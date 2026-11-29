@@ -7,8 +7,13 @@ import ClassPicker from "$lib/ClassPicker.svelte";
 import {
 	activateCamera,
 	assignActiveCamera,
+	type CameraDriverType,
 	type CameraSettings,
+	defaultPylonSettings,
+	type PylonSettings,
+	readCameraType,
 	readDisplayFps,
+	readPylonSettings,
 	rememberActiveCamera,
 	retainCameraSettings,
 	settingsForCamera,
@@ -211,6 +216,21 @@ let cameraModes: CameraMode[] = [];
 let cameraModeDefault = "";
 let cameraResolution = "";
 const DISPLAY_FPS = [15, 20, 25, 30];
+const PYLON_PIXEL_FORMATS = [
+	"RGB8",
+	"BGR8",
+	"Mono8",
+	"BayerRG8",
+	"BayerBG8",
+	"BayerGR8",
+	"BayerGB8",
+];
+let cameraType: CameraDriverType = "uvc";
+let pylonExposureTimeUs = 15000;
+let pylonGainDb = 0;
+let pylonPixelFormat = "RGB8";
+let savedCameraType: CameraDriverType = "uvc";
+let savedPylon: PylonSettings = defaultPylonSettings();
 let cameraDisplayFps = 15;
 let cameraFocus = 50;
 let focusAuto = false;
@@ -2369,6 +2389,100 @@ function cameraSettingsBody() {
 	};
 }
 
+function currentPylonSettings(): PylonSettings {
+	const defaults = defaultPylonSettings();
+	const exposure = Number(pylonExposureTimeUs);
+	const gain = Number(pylonGainDb);
+	const format = pylonPixelFormat.trim();
+	return {
+		exposureTimeUs:
+			Number.isFinite(exposure) && exposure >= 1 && exposure <= 1_000_000
+				? exposure
+				: defaults.exposureTimeUs,
+		gainDb: Number.isFinite(gain) && gain >= 0 && gain <= 48 ? gain : defaults.gainDb,
+		pixelFormat:
+			format.length > 0 && format.length <= 32 ? format : defaults.pixelFormat,
+	};
+}
+
+function showPylon(next: PylonSettings) {
+	pylonExposureTimeUs = next.exposureTimeUs;
+	pylonGainDb = next.gainDb;
+	pylonPixelFormat = PYLON_PIXEL_FORMATS.includes(next.pixelFormat)
+		? next.pixelFormat
+		: defaultPylonSettings().pixelFormat;
+}
+
+async function applyPylonLive(settings: PylonSettings) {
+	if (!inTauri() || cameraType !== "pylon") return;
+	try {
+		await invokeRust("apply_pylon_settings", {
+			exposureTimeUs: settings.exposureTimeUs,
+			gainDb: settings.gainDb,
+			pixelFormat: settings.pixelFormat,
+		});
+	} catch {
+		// Settings stay saved in config even when no Pylon camera is streaming yet.
+	}
+}
+
+async function persistCameraDriver(
+	nextType: CameraDriverType,
+	nextPylon: PylonSettings,
+) {
+	const draft = copyCameraFile();
+	if (draft) {
+		const cam = objectField(draft.camera);
+		cam.type = nextType;
+		cam.pylonSettings = nextPylon;
+		draft.camera = cam;
+		cameraFile = draft;
+		cameraFileVersion += 1;
+	}
+	const version = cameraFileVersion;
+	await queueCameraPost(async () => {
+		const current = await loadDocument();
+		const cam = objectField(current.camera);
+		cam.type = nextType;
+		cam.pylonSettings = nextPylon;
+		current.camera = cam;
+		await storeDocument(current);
+		if (cameraFileVersion !== version) return;
+		cameraFile = current;
+		savedCameraType = nextType;
+		savedPylon = nextPylon;
+	});
+}
+
+async function onCameraTypeChange() {
+	const nextType: CameraDriverType = cameraType === "pylon" ? "pylon" : "uvc";
+	cameraType = nextType;
+	const nextPylon = currentPylonSettings();
+	cameraModes = [];
+	cameraModeDefault = "";
+	cameraListNotice = "";
+	cameraNotice = "";
+	try {
+		await persistCameraDriver(nextType, nextPylon);
+	} catch (err: unknown) {
+		cameraNotice = errorMessage(err, "Could not save camera type");
+		return;
+	}
+	await loadCameraDevices();
+	await loadCameraModes();
+}
+
+async function onPylonSettingChange() {
+	const nextPylon = currentPylonSettings();
+	showPylon(nextPylon);
+	try {
+		await persistCameraDriver(cameraType, nextPylon);
+		await applyPylonLive(nextPylon);
+	} catch (err: unknown) {
+		cameraNotice = errorMessage(err, "Could not save Pylon settings");
+	}
+}
+
 async function postCameraSettings(
 	applyOnly = false,
 	preset?: Omit<CameraSettings, "scale">,
@@ -2382,22 +2496,30 @@ async function postCameraSettings(
 	if (!Number.isInteger(index) || index < 0 || index > 32) {
 		throw new Error("Camera index must be from 0 to 32.");
 	}
-	if (body.resolution !== "" && !isModeId(body.resolution)) {
-		throw new Error("Choose a resolution from the list.");
-	}
-	if (
-		cameraModes.length > 0 &&
-		body.resolution !== "" &&
-		!cameraModes.some((mode) => mode.id === body.resolution)
-	) {
-		throw new Error("Choose a resolution from the list.");
+	if (cameraType === "uvc") {
+		if (body.resolution !== "" && !isModeId(body.resolution)) {
+			throw new Error("Choose a resolution from the list.");
+		}
+		if (
+			cameraModes.length > 0 &&
+			body.resolution !== "" &&
+			!cameraModes.some((mode) => mode.id === body.resolution)
+		) {
+			throw new Error("Choose a resolution from the list.");
+		}
 	}
 	const version = cameraFileVersion;
 	const current = await loadDocument();
 	const existing = settingsForCamera(objectField(current.camera), index);
+	const resolvedResolution =
+		cameraType === "pylon" &&
+		cameraModes.length > 0 &&
+		!cameraModes.some((mode) => mode.id === body.resolution)
+			? existing.resolution
+			: body.resolution;
 	const settings = {
 		index,
-		resolution: body.resolution,
+		resolution: resolvedResolution,
 		displayFps: body.displayFps,
 		focus: body.focus,
 		brightness: body.brightness,
@@ -2411,8 +2533,14 @@ async function postCameraSettings(
 		rememberActiveCamera(current);
 		retainCameraSettings(current, settings);
 	}
+	const cam = objectField(current.camera);
+	cam.type = cameraType;
+	const nextPylon = currentPylonSettings();
+	cam.pylonSettings = nextPylon;
+	current.camera = cam;
 	await storeDocument(current);
 	if (cameraFileVersion === version) cameraFile = current;
+	await applyPylonLive(nextPylon);
 	return { ...settings, status: "pass", message: "Saved" };
 }
 
@@ -2438,6 +2566,8 @@ function pushCameraSettings(id: number) {
 }
 
 function rememberSaved() {
+	savedCameraType = cameraType;
+	savedPylon = currentPylonSettings();
 	savedCamera = {
 		index: Number(cameraIndex),
 		resolution: cameraResolution,
@@ -2494,6 +2624,7 @@ async function applyShownCamera(notice: string) {
 }
 
 function resetCamera() {
+	showPylon(defaultPylonSettings());
 	showCamera({
 		index: Number(cameraIndex),
 		resolution: cameraModeDefault,
@@ -2504,11 +2635,24 @@ function resetCamera() {
 	});
 	void persistResolution(cameraResolution);
 	void persistDisplayFps(cameraDisplayFps);
+	if (cameraType === "pylon") {
+		void persistCameraDriver(cameraType, defaultPylonSettings()).then(() =>
+			applyPylonLive(defaultPylonSettings()),
+		);
+	}
 	void applyShownCamera("Reset to defaults.");
 }
 
 function cancelCameraEdits() {
+	const typeChanged = cameraType !== savedCameraType;
+	cameraType = savedCameraType;
+	showPylon(savedPylon);
 	showCamera(savedCamera);
+	if (typeChanged || cameraType === "pylon") {
+		void persistCameraDriver(savedCameraType, savedPylon).then(() =>
+			applyPylonLive(savedPylon),
+		);
+	}
 	void applyShownCamera("Restored the last saved settings.");
 }
 
@@ -2562,6 +2706,8 @@ async function loadCameraSettings() {
 		if (cameraFileVersion === version) {
 			cameraFile = config;
 			const camera = objectField(config.camera);
+			cameraType = readCameraType(camera);
+			showPylon(readPylonSettings(camera));
 			const index = Number(camera.index);
 			const selected =
 				Number.isInteger(index) && index >= 0 && index <= 32 ? index : 0;
@@ -3217,6 +3363,17 @@ onDestroy(() => {
 									Primary camera
 								</legend>
 								<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
+									Camera type
+									<select
+										class="border border-neutral-600 bg-neutral-950 px-3 py-2 text-base font-medium normal-case tracking-normal text-neutral-100"
+										bind:value={cameraType}
+										on:change={onCameraTypeChange}
+									>
+										<option value="uvc">UVC</option>
+										<option value="pylon">Basler Pylon</option>
+									</select>
+								</label>
+								<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
 									Camera
 									<select
 										class="border border-neutral-600 bg-neutral-950 px-3 py-2 font-mono text-base font-medium normal-case tracking-normal text-neutral-100"
@@ -3228,6 +3385,46 @@ onDestroy(() => {
 										{/each}
 									</select>
 								</label>
+								{#if cameraType === "pylon"}
+									<div class="flex flex-col gap-3 border-t border-neutral-800 pt-3">
+										<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
+											Exposure time (µs)
+											<input
+												type="number"
+												min="1"
+												max="1000000"
+												step="100"
+												class="border border-neutral-600 bg-neutral-950 px-3 py-2 font-mono text-base font-medium normal-case tracking-normal text-neutral-100"
+												bind:value={pylonExposureTimeUs}
+												on:change={onPylonSettingChange}
+											/>
+										</label>
+										<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
+											Gain (dB)
+											<input
+												type="number"
+												min="0"
+												max="48"
+												step="0.5"
+												class="border border-neutral-600 bg-neutral-950 px-3 py-2 font-mono text-base font-medium normal-case tracking-normal text-neutral-100"
+												bind:value={pylonGainDb}
+												on:change={onPylonSettingChange}
+											/>
+										</label>
+										<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
+											Pixel format
+											<select
+												class="border border-neutral-600 bg-neutral-950 px-3 py-2 font-mono text-base font-medium normal-case tracking-normal text-neutral-100"
+												bind:value={pylonPixelFormat}
+												on:change={onPylonSettingChange}
+											>
+												{#each PYLON_PIXEL_FORMATS as format (format)}
+													<option value={format}>{format}</option>
+												{/each}
+											</select>
+										</label>
+									</div>
+								{/if}
 								<p class="text-sm text-neutral-400">
 									The operator page opens this camera. A camera that is unplugged at launch is tried again next time. Resolution, display rate, and levels are kept for each camera.
 								</p>

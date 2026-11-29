@@ -61,6 +61,7 @@ pub fn run() {
             camera::set_camera_autofocus,
             camera::set_camera_exposure,
             camera::set_camera_gain,
+            camera::apply_pylon_settings,
             training::default_training_folder,
             training::check_training_folder,
             training::pick_training_folder,

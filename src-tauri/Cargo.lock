@@ -2595,6 +2595,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2676,6 +2686,7 @@ dependencies = [
  "odbc-api",
  "opencv",
  "ort",
+ "pylon-shimload",
  "rusqlite",
  "rxing",
  "serde",
@@ -3981,6 +3992,15 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
+
+[[package]]
+name = "pylon-shimload"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb31d6f02136a3ff8d7b4e2495a5942908702461ff004e06397e13a83d35fdb4"
+dependencies = [
+ "libloading 0.9.1",
+]
 
 [[package]]
 name = "qoi"

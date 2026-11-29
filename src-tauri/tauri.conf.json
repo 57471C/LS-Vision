@@ -31,7 +31,8 @@
       "models/dinov2_vits14_reg.onnx": "models/dinov2_vits14_reg.onnx",
       "models/dinov2_vitb14_reg.onnx": "models/dinov2_vitb14_reg.onnx",
       "openvino/*.dll": "",
-      "opencv/*.dll": ""
+      "opencv/*.dll": "",
+      "pylon/*.dll": ""
     },
     "icon": [
       "icons/32x32.png",
