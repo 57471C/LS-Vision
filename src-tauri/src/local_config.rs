@@ -1112,6 +1112,11 @@ mod tests {
             Some(""),
             "OpenCV world DLL installs beside the exe"
         );
+        assert_eq!(
+            resources.get("pylon/*.dll").and_then(Value::as_str),
+            Some(""),
+            "Pylon runtime DLLs install beside the exe"
+        );
         assert!(
             resources.values().all(|dest| {
                 dest.as_str()

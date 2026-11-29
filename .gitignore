@@ -46,6 +46,8 @@ src-tauri/models/
 src-tauri/openvino/
 # OpenCV world DLL the installer copies next to the exe. Too large for git.
 src-tauri/opencv/
+# Basler Pylon runtime DLLs and C ABI shim the installer copies next to the exe. Too large for git.
+src-tauri/pylon/
 # Local OpenVINO plugin hunt: error log, pyke archive, and the Python wheel extract.
 /ov-error.txt
 src-tauri/ov-extract/
