@@ -4,6 +4,11 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { onDestroy, onMount, tick } from "svelte";
+import DetectionsPanel, {
+	type PreviewDetectionMark,
+} from "$lib/camera-preview/DetectionsPanel.svelte";
+import PreviewControlBar from "$lib/camera-preview/PreviewControlBar.svelte";
+import PreviewModals from "$lib/camera-preview/PreviewModals.svelte";
 import {
 	assignActiveCamera,
 	readUvcSettings,
@@ -15,12 +20,7 @@ import { catalogueMiss, readMatchThreshold } from "$lib/catalogue-capture";
 import DetectingOverlay from "$lib/DetectingOverlay.svelte";
 import DimensionMarks from "$lib/DimensionMarks.svelte";
 import { boxesFromDetect } from "$lib/detect-labels";
-import {
-	type DinoMatch,
-	dinoDisagrees,
-	dinoMatchChoice,
-	dinoMatchLabel,
-} from "$lib/dino-feedback";
+import { type DinoMatch, dinoMatchLabel } from "$lib/dino-feedback";
 import MeasureOverlay from "$lib/MeasureOverlay.svelte";
 import {
 	type CameraScale,
@@ -37,7 +37,6 @@ import {
 } from "$lib/measure";
 import {
 	layoutDimensions,
-	type MetrologySpan,
 	metrologySpans,
 	mismatchNote,
 	type OverlayBox,
@@ -120,24 +119,7 @@ let snapshotDay = "";
 let snapshotMessage = "";
 let snapshotSaved = "";
 
-type DetectMark = {
-	ic: string;
-	classIc: string;
-	confidence: number;
-	x: number;
-	y: number;
-	w: number;
-	h: number;
-	color: string;
-	index: number;
-	embed: boolean;
-	sensor: [number, number, number, number];
-	catalogueMiss: boolean;
-	dinoMatches: DinoMatch[];
-	metrologyNote: string;
-	metrologyMismatch: boolean;
-	spans: MetrologySpan[];
-};
+type DetectMark = PreviewDetectionMark;
 
 type Region = {
 	x: number;
@@ -1936,57 +1918,6 @@ onDestroy(() => {
 		html {
 			color-scheme: dark;
 		}
-
-		.focus-slider {
-			-webkit-appearance: none;
-			appearance: none;
-			height: 18px;
-			background: transparent;
-			cursor: pointer;
-		}
-
-		.focus-slider::-webkit-slider-runnable-track {
-			height: 4px;
-			border-radius: 999px;
-			background: linear-gradient(to right, #3b82f6 var(--fill), #d4d4d4 var(--fill));
-		}
-
-		.focus-slider::-webkit-slider-thumb {
-			-webkit-appearance: none;
-			appearance: none;
-			width: 16px;
-			height: 16px;
-			margin-top: -6px;
-			border: 2px solid #f5f5f5;
-			border-radius: 999px;
-			background: #3b82f6;
-		}
-
-		.focus-slider:focus-visible::-webkit-slider-thumb {
-			outline: 2px solid #93c5fd;
-			outline-offset: 2px;
-		}
-
-		.focus-slider::-moz-range-track {
-			height: 4px;
-			border: none;
-			border-radius: 999px;
-			background: #d4d4d4;
-		}
-
-		.focus-slider::-moz-range-progress {
-			height: 4px;
-			border-radius: 999px;
-			background: #3b82f6;
-		}
-
-		.focus-slider::-moz-range-thumb {
-			width: 16px;
-			height: 16px;
-			border: 2px solid #f5f5f5;
-			border-radius: 999px;
-			background: #3b82f6;
-		}
 	</style>
 </svelte:head>
 
@@ -2283,118 +2214,22 @@ onDestroy(() => {
 					{/if}
 				{/each}
 			</svg>
-			<div
-				class="absolute left-3 top-3 z-[4] max-h-[75vh] w-[min(28rem,calc(100%-1.5rem))] overflow-auto border border-neutral-700 bg-neutral-950/95 px-4 py-3"
-				on:pointerdown|stopPropagation
-			>
-				<p class="text-xs font-semibold uppercase tracking-widest text-neutral-400">
-					Detections
-				</p>
-				{#if detectMarks.length === 0}
-					<p class="mt-1 text-base text-neutral-200">No detections.</p>
-				{:else}
-					<ul class="mt-2 space-y-3">
-						{#each detectMarks as mark, markIndex (`${markIndex}:${mark.ic}:${mark.confidence}`)}
-							{@const picked = selectedMatch(mark)}
-							{@const typeOff = dinoDisagrees(mark.classIc, picked ? [picked] : mark.dinoMatches)}
-							<li>
-								{#if admin && mark.embed}
-									<button
-										type="button"
-										class="w-full px-1 text-left text-base font-semibold"
-										class:bg-neutral-800={selected.includes(mark.index)}
-										class:text-blue-300={typeOff}
-										class:text-neutral-100={!typeOff}
-										aria-pressed={selected.includes(mark.index)}
-										on:click={() => toggleMark(mark.index)}
-									>
-										{mark.ic}
-										<span class="text-sm font-normal text-neutral-400">{mark.confidence.toFixed(2)}</span>
-									</button>
-								{:else}
-									<p
-										class="px-1 text-base font-semibold"
-										class:text-blue-300={typeOff}
-										class:text-neutral-100={!typeOff}
-									>
-										{mark.ic}
-										<span class="text-sm font-normal text-neutral-400">{mark.confidence.toFixed(2)}</span>
-									</p>
-								{/if}
-								{#if mark.dinoMatches.length > 0}
-									<div class="mt-1 flex items-center gap-2">
-										<label class="min-w-0 flex-1" for={"dino-match-" + mark.index}>
-											<span class="sr-only">Closest matches for {mark.classIc}</span>
-											<select
-												id={"dino-match-" + mark.index}
-												class="w-full border border-neutral-600 bg-neutral-950 px-2 py-1.5 text-sm text-neutral-100"
-												value={selectedIc(mark)}
-												on:change={(event) => chooseMatch(mark.index, event)}
-											>
-												{#each mark.dinoMatches as hit (hit.ic)}
-													<option value={hit.ic} title={hit.ic}>{dinoMatchChoice(hit)}</option>
-												{/each}
-											</select>
-										</label>
-										{#if admin}
-											<button
-												type="button"
-												class="shrink-0 border border-blue-500 bg-blue-600 px-3 py-1.5 text-sm font-semibold text-white disabled:border-neutral-700 disabled:bg-neutral-800 disabled:text-neutral-500"
-												disabled={assignBusy || selectedIc(mark).length === 0}
-												on:click={() => void assignAs(mark, selectedIc(mark))}
-											>
-												Append
-											</button>
-										{/if}
-									</div>
-								{/if}
-								{#if mark.catalogueMiss}
-									<button
-										type="button"
-										class="mt-1 px-1 text-left text-xs font-semibold text-amber-200"
-										on:click={() => openCatalogueCapture(mark)}
-									>
-										Save to catalogue
-									</button>
-								{/if}
-								{#if mark.metrologyNote}
-									<p class="px-1 text-xs font-semibold text-red-200">{mark.metrologyNote}</p>
-								{/if}
-							</li>
-						{/each}
-					</ul>
-				{/if}
-				{#if admin && detectMarks.some((mark) => mark.embed)}
-					<div class="mt-3">
-						<button
-							type="button"
-							class="border border-neutral-600 bg-neutral-800 px-2 py-1 text-xs font-semibold text-neutral-100 disabled:border-neutral-700 disabled:text-neutral-500"
-							disabled={saveBusy || selected.length === 0}
-							title="Appends these crops under the model class."
-							on:click={saveReferences}
-						>
-							{saveBusy ? "Saving..." : "Save as reference"}
-						</button>
-					</div>
-					{#if saveNote}
-						<p class="mt-1 text-xs text-neutral-200">{saveNote}</p>
-					{:else if selected.length === 0}
-						<p class="mt-1 text-xs text-neutral-400">Select one or more boxes to save a reference.</p>
-					{/if}
-				{:else if admin && detectMarks.length > 0}
-					<p class="mt-2 text-xs text-amber-200">DINOv2 is not loaded.</p>
-				{/if}
-				{#if admin}
-					<p class="mt-2 text-xs text-neutral-400">Drag a region to capture a missed part.</p>
-				{/if}
-				<button
-					type="button"
-					class="mt-2 border border-neutral-600 bg-neutral-800 px-2 py-1 text-xs font-semibold text-neutral-100"
-					on:click={clearDetect}
-				>
-					Clear
-				</button>
-			</div>
+			<DetectionsPanel
+				{detectMarks}
+				{admin}
+				{selected}
+				{assignBusy}
+				{saveBusy}
+				{saveNote}
+				{selectedMatch}
+				{selectedIc}
+				onToggleMark={toggleMark}
+				onChooseMatch={chooseMatch}
+				onAssignAs={(mark, ic) => void assignAs(mark, ic)}
+				onOpenCatalogueCapture={openCatalogueCapture}
+				onSaveReferences={saveReferences}
+				onClearDetect={clearDetect}
+			/>
 			{#if admin && (marquee || marqueeNote)}
 				<div
 					class="absolute right-3 top-3 z-[5] w-56 border border-neutral-700 bg-neutral-950/95 px-3 py-2"
@@ -2447,71 +2282,6 @@ onDestroy(() => {
 				</div>
 			{/if}
 		{/if}
-		{#if captureMark}
-			<div
-				class="absolute inset-0 z-[7] flex items-center justify-center bg-black/60 px-4"
-				role="dialog"
-				aria-label="Save catalogue crop"
-				on:pointerdown|stopPropagation
-			>
-				<div class="w-72 border border-neutral-700 bg-neutral-950 px-3 py-3">
-					<p class="text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
-						Catalogue
-					</p>
-					<p class="mt-1 font-mono text-sm text-neutral-100">{captureMark.ic}</p>
-					{#if captureImage}
-						<img
-							src={captureImage}
-							alt="Crop"
-							class="mt-2 max-h-40 w-full border border-neutral-800 object-contain"
-						/>
-					{:else if captureBusy}
-						<p class="mt-2 text-xs text-neutral-300">Reading the crop...</p>
-					{/if}
-					<label
-						class="mt-2 flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400"
-						for="catalogue-ic"
-					>
-						IC
-						<input
-							id="catalogue-ic"
-							bind:value={captureIc}
-							list="catalogue-class-names"
-							class="border border-neutral-600 bg-neutral-950 px-2 py-1 font-mono text-sm font-medium normal-case tracking-normal text-neutral-100"
-							disabled={captureBusy}
-							autocomplete="off"
-							spellcheck="false"
-						/>
-					</label>
-					<datalist id="catalogue-class-names">
-						{#each classNames as name, nameIndex (nameIndex)}
-							<option value={name}></option>
-						{/each}
-					</datalist>
-					<div class="mt-2 flex items-center gap-2">
-						<button
-							type="button"
-							class="border border-blue-500 bg-blue-600 px-2 py-1 text-sm font-semibold text-white disabled:border-neutral-700 disabled:bg-neutral-800 disabled:text-neutral-500"
-							disabled={captureBusy || captureIc.trim().length === 0 || !captureImage}
-							on:click={saveCatalogueCrop}
-						>
-							{captureBusy && captureImage ? "Saving..." : "Save"}
-						</button>
-						<button
-							type="button"
-							class="border border-neutral-600 bg-neutral-800 px-2 py-1 text-sm font-semibold text-neutral-100"
-							disabled={captureBusy}
-							on:click={closeCatalogue}
-						>
-							Cancel
-						</button>
-					</div>
-					{#if captureNote}
-						<p class="mt-1 text-xs text-amber-200">{captureNote}</p>
-					{/if}
-				</div>
-			</div>
-		{/if}
 		{#if failed || !painted}
 			<p class="absolute inset-0 flex items-center justify-center px-6 text-center text-sm text-neutral-300">
 				{message || "Opening camera…"}
@@ -2540,228 +2310,57 @@ onDestroy(() => {
 				<DetectingOverlay />
 			</div>
 		{/if}
-		<div
-			bind:this={barEl}
-			class="absolute inset-x-0 bottom-0 z-[4] flex flex-col gap-2 bg-neutral-950/80 px-4 py-2 transition-all duration-200 {barVisible
-				? 'translate-y-0 opacity-100'
-				: 'pointer-events-none translate-y-full opacity-0'}"
-			on:pointerdown|stopPropagation={onBarPointerDown}
-			on:focusin={onBarFocusIn}
-			on:focusout={onBarFocusOut}
-		>
-			<div class="flex items-center gap-3">
-				<label class="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-widest text-neutral-300" for="preview-exposure">
-					Exposure
-					<input
-						id="preview-exposure"
-						type="number"
-						class="w-20 border border-neutral-600 bg-neutral-950 px-2 py-1 font-mono text-sm font-medium normal-case tracking-normal text-neutral-100"
-						min="-13"
-						max="20000"
-						step="1"
-						value={exposureAbsolute}
-						aria-label="Exposure"
-						disabled={snapshotOpen}
-						on:change={onExposureChange}
-					/>
-				</label>
-				<label class="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-widest text-neutral-300" for="preview-gain">
-					Gain
-					<input
-						id="preview-gain"
-						type="number"
-						class="w-16 border border-neutral-600 bg-neutral-950 px-2 py-1 font-mono text-sm font-medium normal-case tracking-normal text-neutral-100"
-						min="0"
-						max="255"
-						step="1"
-						value={gain}
-						aria-label="Gain"
-						disabled={snapshotOpen}
-						on:change={onGainChange}
-					/>
-				</label>
-				{#if controlNotice}
-					<span class="min-w-0 truncate text-xs text-amber-300" title={controlNotice}>{controlNotice}</span>
-				{/if}
-				<div
-					class="ml-auto inline-flex shrink-0 border border-neutral-600 bg-neutral-900"
-					role="group"
-					aria-label="Preview resolution"
-				>
-					<button
-						type="button"
-						class="px-2 py-1 text-[11px] font-semibold uppercase tracking-widest disabled:opacity-50 {!fullRes
-							? 'bg-blue-600 text-white'
-							: 'bg-neutral-900 text-neutral-300 hover:text-white'}"
-						aria-pressed={!fullRes}
-						disabled={snapshotOpen}
-						on:click={() => setFullRes(false)}
-					>
-						Preview
-					</button>
-					<button
-						type="button"
-						class="border-l border-neutral-600 px-2 py-1 text-[11px] font-semibold uppercase tracking-widest disabled:opacity-50 {fullRes
-							? 'bg-blue-600 text-white'
-							: 'bg-neutral-900 text-neutral-300 hover:text-white'}"
-						aria-pressed={fullRes}
-						disabled={snapshotOpen}
-						on:click={() => setFullRes(true)}
-					>
-						Full res
-					</button>
-				</div>
-			</div>
-			<div class="flex items-center gap-3">
-			<span class="shrink-0 text-[11px] font-semibold uppercase tracking-widest text-neutral-300">Focus</span>
-			<input
-				type="range"
-				class="focus-slider min-w-0 flex-1"
-				min="0"
-				max="100"
-				step="1"
-				value={focus}
-				style="--fill: {focus}%"
-				aria-label="Focus"
-				disabled={snapshotOpen}
-				on:input={onFocusInput}
-			/>
-			<button
-				type="button"
-				class="shrink-0 border border-neutral-500 bg-neutral-800 px-2 py-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-100 disabled:opacity-50"
-				aria-label="Autofocus"
-				disabled={snapshotOpen}
-				on:click={onAutoFocus}
-			>
-				Auto
-			</button>
-			<span class="w-8 shrink-0 text-right font-mono text-sm tabular-nums text-neutral-100">{focus}</span>
-			{#if focusStatus}
-				<span class="shrink-0 text-xs text-neutral-200">{focusStatus}</span>
-			{/if}
-			{#if focusNotice}
-				<span class="max-w-36 truncate text-xs text-amber-300" title={focusNotice}>{focusNotice}</span>
-			{/if}
-			<div class="ml-auto flex shrink-0 items-center gap-2">
-				<button
-					type="button"
-					class="inline-flex min-h-9 items-center gap-2 border border-blue-500 bg-blue-600 px-3 text-sm font-semibold text-white disabled:border-neutral-700 disabled:bg-neutral-800 disabled:text-neutral-500"
-					title="Detect"
-					disabled={!modelReady || detectBusy || snapshotOpen}
-					on:click={runDetect}
-				>
-					{detectBusy ? "Detecting..." : "Detect"}
-				</button>
-				{#if modelChecked && !modelReady}
-					<span class="max-w-40 text-xs text-amber-200">No model loaded.</span>
-				{:else if detectNote}
-					<span class="max-w-40 truncate text-xs text-amber-200" title={detectNote}>{detectNote}</span>
-				{/if}
-			</div>
-			</div>
-		</div>
+		<PreviewControlBar
+			bind:barEl
+			{barVisible}
+			{snapshotOpen}
+			{exposureAbsolute}
+			{gain}
+			{controlNotice}
+			{fullRes}
+			{focus}
+			{focusStatus}
+			{focusNotice}
+			{modelReady}
+			{modelChecked}
+			{detectBusy}
+			{detectNote}
+			onPointerDown={onBarPointerDown}
+			onFocusIn={onBarFocusIn}
+			onFocusOut={onBarFocusOut}
+			onExposureChange={onExposureChange}
+			onGainChange={onGainChange}
+			onFullResChange={setFullRes}
+			onFocusInput={onFocusInput}
+			onAutoFocus={onAutoFocus}
+			onDetect={runDetect}
+		/>
 	</div>
-	{#if scaleModal}
-		<div class="absolute inset-0 z-20 flex items-center justify-center bg-black/70 p-4">
-			<form
-				class="w-full max-w-md border border-neutral-700 bg-neutral-900 p-4"
-				role="dialog"
-				aria-modal="true"
-				aria-labelledby="scale-title"
-				on:submit|preventDefault={confirmScale}
-			>
-				<h2 id="scale-title" class="text-base font-semibold tracking-tight">Known length</h2>
-				<p class="mt-2 text-sm text-neutral-300">
-					The line is {pendingScale ? Math.round(pendingScale.pixels) : 0} px. Enter its real length.
-				</p>
-				<label class="mt-3 flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400" for="scale-length">
-					Length
-					<span class="flex items-center gap-2 normal-case tracking-normal">
-						<input
-							bind:this={scaleInput}
-							bind:value={scaleMm}
-							id="scale-length"
-							class="min-w-0 flex-1 border border-neutral-600 bg-neutral-950 px-3 py-2 font-mono text-base font-medium text-neutral-100"
-							inputmode="decimal"
-							autocomplete="off"
-							spellcheck="false"
-							disabled={scaleSaving}
-						/>
-						<span class="font-mono text-sm text-neutral-300">mm</span>
-					</span>
-				</label>
-				{#if scaleError}
-					<p class="mt-2 text-sm text-amber-200">{scaleError}</p>
-				{/if}
-				<div class="mt-4 flex flex-wrap items-center gap-2">
-					<button
-						type="submit"
-						class="inline-flex min-h-11 items-center border border-blue-500 bg-blue-600 px-4 text-sm font-semibold text-white disabled:border-neutral-700 disabled:bg-neutral-800 disabled:text-neutral-500"
-						disabled={scaleSaving}
-					>
-						{scaleSaving ? "Saving..." : "Save"}
-					</button>
-					<button
-						type="button"
-						class="inline-flex min-h-11 items-center border border-neutral-600 bg-neutral-800 px-4 text-sm font-semibold text-neutral-100"
-						on:click={cancelScaleMode}
-						disabled={scaleSaving}
-					>
-						Cancel
-					</button>
-				</div>
-			</form>
-		</div>
-	{/if}
-	{#if snapshotOpen}
-		<div class="absolute inset-0 z-10 flex items-center justify-center bg-black/70 p-4">
-			<form
-				class="w-full max-w-md border border-neutral-700 bg-neutral-900 p-4"
-				role="dialog"
-				aria-modal="true"
-				aria-labelledby="snapshot-title"
-				on:submit|preventDefault={confirmSnapshot}
-			>
-				<h2 id="snapshot-title" class="text-base font-semibold tracking-tight">Save training image</h2>
-				<p class="mt-2 break-all font-mono text-xs text-neutral-400">
-					{snapshotFolder}{snapshotFolder ? "\\" : ""}{snapshotDay}
-				</p>
-				<label class="mt-3 flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
-					File name
-					<span class="flex items-center gap-2 normal-case tracking-normal">
-						<input
-							bind:this={nameInput}
-							bind:value={snapshotName}
-							id="training-snapshot-name"
-							class="min-w-0 flex-1 border border-neutral-600 bg-neutral-950 px-3 py-2 font-mono text-base font-medium text-neutral-100"
-							disabled={snapshotBusy}
-							autocomplete="off"
-							spellcheck="false"
-						/>
-						<span class="font-mono text-sm text-neutral-300">.jpg</span>
-					</span>
-				</label>
-				{#if snapshotMessage}
-					<p class="mt-2 text-sm text-neutral-200">{snapshotMessage}</p>
-				{/if}
-				<div class="mt-4 flex flex-wrap items-center gap-2">
-					<button
-						type="submit"
-						class="inline-flex min-h-11 items-center border border-blue-500 bg-blue-600 px-4 text-sm font-semibold text-white disabled:border-neutral-700 disabled:bg-neutral-800 disabled:text-neutral-500"
-						disabled={snapshotBusy}
-					>
-						{snapshotBusy ? "Saving..." : "Save"}
-					</button>
-					<button
-						type="button"
-						class="inline-flex min-h-11 items-center border border-neutral-600 bg-neutral-800 px-4 text-sm font-semibold text-neutral-100"
-						on:click={cancelSnapshot}
-						disabled={snapshotBusy}
-					>
-						Cancel
-					</button>
-				</div>
-			</form>
-		</div>
-	{/if}
+	<PreviewModals
+		{captureMark}
+		{captureImage}
+		{captureBusy}
+		bind:captureIc
+		{captureNote}
+		{classNames}
+		onSaveCatalogueCrop={saveCatalogueCrop}
+		onCloseCatalogue={closeCatalogue}
+		{scaleModal}
+		{pendingScale}
+		bind:scaleInput
+		bind:scaleMm
+		{scaleSaving}
+		{scaleError}
+		onConfirmScale={confirmScale}
+		onCancelScale={cancelScaleMode}
+		{snapshotOpen}
+		{snapshotFolder}
+		{snapshotDay}
+		bind:nameInput
+		bind:snapshotName
+		{snapshotBusy}
+		{snapshotMessage}
+		onConfirmSnapshot={confirmSnapshot}
+		onCancelSnapshot={cancelSnapshot}
+	/>
 </div>
