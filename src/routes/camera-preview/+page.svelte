@@ -57,6 +57,8 @@ const DISPLAY_FPS = [15, 20, 25, 30];
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 8;
 const ZOOM_FACTOR = 1.1;
+const BAR_HOT_ZONE_PX = 80;
+const BAR_HIDE_DELAY_MS = 1500;
 
 type PreviewBody = {
 	status?: string;
@@ -227,6 +229,12 @@ let aimClient: { x: number; y: number } | null = null;
 let aimFrame = 0;
 let frameEl: HTMLDivElement | undefined;
 let pressMark: DetectMark | null = null;
+let fullRes = false;
+let scaleAutoFullRes = false;
+let barEl: HTMLDivElement | undefined;
+let barVisible = false;
+let barFocused = false;
+let barTimer: ReturnType<typeof setTimeout> | null = null;
 
 $: shownMarquee = marqueeDraft ?? marquee;
 
@@ -783,7 +791,67 @@ function scheduleAim() {
 	});
 }
 
+function clearBarTimer() {
+	if (barTimer !== null) {
+		clearTimeout(barTimer);
+		barTimer = null;
+	}
+}
+
+function scheduleBarHide() {
+	clearBarTimer();
+	if (barFocused) return;
+	barTimer = setTimeout(() => {
+		barTimer = null;
+		if (!barFocused) barVisible = false;
+	}, BAR_HIDE_DELAY_MS);
+}
+
+function onWindowPointerMove(event: PointerEvent) {
+	const inHotZone = window.innerHeight - event.clientY <= BAR_HOT_ZONE_PX;
+	const onBar =
+		barVisible && barEl
+			? event.clientY >= barEl.getBoundingClientRect().top
+			: false;
+	if (inHotZone || onBar) {
+		barVisible = true;
+		scheduleBarHide();
+	} else if (barVisible && !barFocused && barTimer === null) {
+		scheduleBarHide();
+	}
+}
+
+function onBarFocusIn() {
+	barFocused = true;
+	barVisible = true;
+	clearBarTimer();
+}
+
+function onBarFocusOut(event: FocusEvent) {
+	if (barEl?.contains(event.relatedTarget as Node | null)) return;
+	barFocused = false;
+	scheduleBarHide();
+}
+
+function onBarPointerDown() {
+	barVisible = true;
+	clearBarTimer();
+}
+
+function setFullRes(next: boolean, manual = true) {
+	if (manual) scaleAutoFullRes = false;
+	if (next === fullRes) return;
+	fullRes = next;
+	paintStamps.length = 0;
+	canvasFps = "";
+	generation += 1;
+	void runPreview(generation);
+}
+
 function onViewportLeave() {
+	if (barVisible && !barFocused && barTimer === null) {
+		scheduleBarHide();
+	}
 	if (drawing) return;
 	aim = null;
 	aimClient = null;
@@ -1014,6 +1082,7 @@ async function runPreview(gen: number) {
 		try {
 			const body = await invoke<PreviewBody>("capture_preview", {
 				index: current,
+				fullRes,
 			});
 			if (gen !== generation || current !== index) return;
 			if (body.status === "fail" || !body.image) {
@@ -1083,6 +1152,10 @@ function cancelScaleMode() {
 	scaleSaving = false;
 	pendingScale = null;
 	if (!measureOn) measureLine = null;
+	if (scaleAutoFullRes) {
+		scaleAutoFullRes = false;
+		setFullRes(false, false);
+	}
 }
 
 function toggleScaleMode() {
@@ -1095,6 +1168,10 @@ function toggleScaleMode() {
 	measureOn = false;
 	measureLine = null;
 	scaleMode = true;
+	if (!fullRes) {
+		scaleAutoFullRes = true;
+		setFullRes(true, false);
+	}
 }
 
 function toggleMeasure() {
@@ -1175,6 +1252,10 @@ async function confirmScale() {
 		pendingScale = null;
 		measureLine = null;
 		scaleMm = "";
+		if (scaleAutoFullRes) {
+			scaleAutoFullRes = false;
+			setFullRes(false, false);
+		}
 	} catch (err: unknown) {
 		scaleError = invokeMessage(err, "Could not save the scale.");
 	} finally {
@@ -1840,6 +1921,7 @@ onMount(() => {
 onDestroy(() => {
 	closed = true;
 	generation += 1;
+	clearBarTimer();
 	if (focusTimer) clearTimeout(focusTimer);
 	if (aimFrame) cancelAnimationFrame(aimFrame);
 	void invoke("release_preview_frame").catch(() => {
@@ -1913,6 +1995,7 @@ onDestroy(() => {
 	on:keyup={onKeyUp}
 	on:blur={releaseSpace}
 	on:focus={refreshModel}
+	on:pointermove={onWindowPointerMove}
 />
 
 <div bind:this={pageEl} class="relative flex h-dvh flex-col overflow-hidden bg-neutral-950 text-neutral-100">
@@ -2458,8 +2541,13 @@ onDestroy(() => {
 			</div>
 		{/if}
 		<div
-			class="absolute inset-x-0 bottom-0 z-[4] flex flex-col gap-2 bg-neutral-950/80 px-4 py-2"
-			on:pointerdown|stopPropagation
+			bind:this={barEl}
+			class="absolute inset-x-0 bottom-0 z-[4] flex flex-col gap-2 bg-neutral-950/80 px-4 py-2 transition-all duration-200 {barVisible
+				? 'translate-y-0 opacity-100'
+				: 'pointer-events-none translate-y-full opacity-0'}"
+			on:pointerdown|stopPropagation={onBarPointerDown}
+			on:focusin={onBarFocusIn}
+			on:focusout={onBarFocusOut}
 		>
 			<div class="flex items-center gap-3">
 				<label class="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-widest text-neutral-300" for="preview-exposure">
@@ -2495,6 +2583,34 @@ onDestroy(() => {
 				{#if controlNotice}
 					<span class="min-w-0 truncate text-xs text-amber-300" title={controlNotice}>{controlNotice}</span>
 				{/if}
+				<div
+					class="ml-auto inline-flex shrink-0 border border-neutral-600 bg-neutral-900"
+					role="group"
+					aria-label="Preview resolution"
+				>
+					<button
+						type="button"
+						class="px-2 py-1 text-[11px] font-semibold uppercase tracking-widest disabled:opacity-50 {!fullRes
+							? 'bg-blue-600 text-white'
+							: 'bg-neutral-900 text-neutral-300 hover:text-white'}"
+						aria-pressed={!fullRes}
+						disabled={snapshotOpen}
+						on:click={() => setFullRes(false)}
+					>
+						Preview
+					</button>
+					<button
+						type="button"
+						class="border-l border-neutral-600 px-2 py-1 text-[11px] font-semibold uppercase tracking-widest disabled:opacity-50 {fullRes
+							? 'bg-blue-600 text-white'
+							: 'bg-neutral-900 text-neutral-300 hover:text-white'}"
+						aria-pressed={fullRes}
+						disabled={snapshotOpen}
+						on:click={() => setFullRes(true)}
+					>
+						Full res
+					</button>
+				</div>
 			</div>
 			<div class="flex items-center gap-3">
 			<span class="shrink-0 text-[11px] font-semibold uppercase tracking-widest text-neutral-300">Focus</span>

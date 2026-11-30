@@ -1224,15 +1224,20 @@ fn test_latest() -> &'static Mutex<Option<crate::frame::RawFrame>> {
     LATEST.get_or_init(|| Mutex::new(None))
 }
 
-/// Latest frame, scaled to fit in 1280×720. The open mode is unchanged,
-/// so a later `capture_snapshot` is still the full selected resolution.
+/// Latest frame, scaled to fit in 1280×720 unless `full_res` is true. The open
+/// mode is unchanged, so a later `capture_snapshot` is still the full selected resolution.
 #[tauri::command]
-pub fn capture_preview(index: Option<u32>) -> Result<Value, String> {
+pub fn capture_preview(index: Option<u32>, full_res: Option<bool>) -> Result<Value, String> {
     let frame = match command_frame(index, false) {
         FrameFetch::Ready(frame) => frame,
         FrameFetch::Done(response) => return response,
     };
-    match use_frame(&frame, encode_preview) {
+    let encode = if full_res.unwrap_or(false) {
+        encode_full_preview
+    } else {
+        encode_preview
+    };
+    match use_frame(&frame, encode) {
         Ok((jpeg, preview_width, preview_height)) => {
             let mut body = snapshot_body(&frame, &jpeg, frame.width, frame.height);
             if let Some(object) = body.as_object_mut() {
@@ -2631,6 +2636,18 @@ fn encode_preview(bytes: &[u8], mode: Mode) -> Result<(Vec<u8>, u32, u32), Strin
         preview_width,
         preview_height,
     ))
+}
+
+fn encode_full_preview(bytes: &[u8], mode: Mode) -> Result<(Vec<u8>, u32, u32), String> {
+    if mode.format == PixelFormat::Nv12 {
+        return Ok((
+            nv12_to_jpeg(bytes, mode.width, mode.height)?,
+            mode.width,
+            mode.height,
+        ));
+    }
+    let (rgb, width, height) = rgb_frame(bytes, mode)?;
+    Ok((compress_rgb(&rgb, width, height)?, width, height))
 }
 
 fn scale_nv12(
@@ -4833,7 +4850,7 @@ mod tests {
             let _ = capture_still(Some(index)).expect("open");
             thread::sleep(Duration::from_millis(400));
             let started = Instant::now();
-            let body = capture_preview(Some(index)).expect("preview");
+            let body = capture_preview(Some(index), None).expect("preview");
             eprintln!(
                 "camera {index} preview encode {} ms capture {}x{} preview {}x{} fps={} jpeg_chars={}",
                 started.elapsed().as_millis(),
@@ -4855,7 +4872,7 @@ mod tests {
             assert!(fps > 20.0, "camera {index} capture fps {fps}: {body}");
             for step in 0..3 {
                 thread::sleep(Duration::from_millis(66));
-                let body = capture_preview(Some(index)).expect("preview");
+                let body = capture_preview(Some(index), None).expect("preview");
                 let fps = body["fps"].as_f64().unwrap_or(0.0);
                 eprintln!(
                     "camera {index} preview step {step} fps={fps} {}x{}",
@@ -5179,7 +5196,7 @@ mod tests {
         assert_eq!(focus["status"], "pass", "{focus}");
         assert_eq!(focus["focus"], 25);
 
-        let preview = capture_preview(Some(index)).expect("preview");
+        let preview = capture_preview(Some(index), None).expect("preview");
         assert_eq!(preview["status"], "pass", "{preview}");
         let image = preview["image"].as_str().unwrap_or("");
         assert!(image.starts_with("data:image/jpeg"), "{preview}");
@@ -5189,7 +5206,7 @@ mod tests {
         assert!(still["width"].as_u64().unwrap_or(0) > 0, "{still}");
         assert!(still["height"].as_u64().unwrap_or(0) > 0, "{still}");
 
-        let again = capture_preview(Some(index)).expect("preview continues");
+        let again = capture_preview(Some(index), None).expect("preview continues");
         assert_eq!(again["status"], "pass", "{again}");
         assert!(
             again["image"]
@@ -5198,5 +5215,37 @@ mod tests {
                 .starts_with("data:image/jpeg"),
             "{again}"
         );
+    }
+
+    #[test]
+    fn full_res_preview_keeps_native_dimensions() {
+        let width = 1920_u32;
+        let height = 1080_u32;
+        let rgb_bytes = vec![128_u8; (width * height * 3) as usize];
+        let rgb_mode = Mode {
+            index: 0,
+            width,
+            height,
+            fps_num: 30_000,
+            fps_den: 1000,
+            format: PixelFormat::Rgb8,
+        };
+        let (jpeg, fw, fh) = encode_full_preview(&rgb_bytes, rgb_mode).unwrap();
+        assert_eq!((fw, fh), (1920, 1080));
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+
+        let nv12_size = (width * height * 3 / 2) as usize;
+        let nv12_bytes = vec![64_u8; nv12_size];
+        let nv12_mode = Mode {
+            index: 0,
+            width,
+            height,
+            fps_num: 30_000,
+            fps_den: 1000,
+            format: PixelFormat::Nv12,
+        };
+        let (nv12_jpeg, nfw, nfh) = encode_full_preview(&nv12_bytes, nv12_mode).unwrap();
+        assert_eq!((nfw, nfh), (1920, 1080));
+        assert!(nv12_jpeg.starts_with(&[0xFF, 0xD8]));
     }
 }
