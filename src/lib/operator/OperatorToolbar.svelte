@@ -17,6 +17,7 @@ const {
 	saveCameraIndex,
 	setDetectSlot,
 	toggleFeed,
+	toggleLiveDemo,
 } = useOperator();
 
 function detectSlotChanged(event: Event) {
@@ -72,6 +73,7 @@ function cameraChanged(event: Event) {
 		on:click={decodeAndInspect}
 		disabled={$operator.loading ||
 			$operator.detectState === "running" ||
+			$operator.liveDemo ||
 			(!$operator.testMode && $operator.barcodeScanDisabled)}
 	>
 		{$operator.testMode ? "Use typed code" : "Decode QR / Barcode"}
@@ -86,6 +88,21 @@ function cameraChanged(event: Event) {
 		{$operator.feedBusy ? "Please wait" : $operator.feedOn ? "Stop feed" : "Start feed"}
 	</button>
 	{#if $operator.admin}
+		<button
+			type="button"
+			class="inline-flex min-h-11 items-center gap-2 border px-4 text-sm font-semibold disabled:cursor-not-allowed disabled:border-neutral-700 disabled:bg-neutral-800 disabled:text-neutral-500 {$operator.liveDemo
+				? 'border-emerald-500 bg-emerald-600 text-white'
+				: 'border-neutral-600 bg-neutral-800 text-neutral-100'}"
+			aria-pressed={$operator.liveDemo}
+			disabled={!$operator.liveDemo &&
+				(!$operator.feedOn || $camerasMissing || $operator.feedBusy)}
+			on:click={toggleLiveDemo}
+		>
+			{#if $operator.liveDemo}
+				<span class="h-2 w-2 shrink-0 rounded-full bg-white" aria-hidden="true"></span>
+			{/if}
+			Live
+		</button>
 		<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
 			Slot
 			<select

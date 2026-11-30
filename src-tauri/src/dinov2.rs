@@ -695,6 +695,51 @@ pub(crate) fn best_similarity(class_name: &str, values: &[f32]) -> Option<f32> {
     best
 }
 
+/// Best matching IC across all stored `dinov2-references.json` entries for one crop.
+pub(crate) fn match_best_reference(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    bbox: [i32; 4],
+) -> Option<(String, f32)> {
+    {
+        let guard = lock(&REFERENCES);
+        if guard.vectors.is_empty() {
+            return None;
+        }
+    }
+    let values = {
+        let mut guard = lock(&STATE);
+        let session = guard.as_mut().and_then(|state| state.session.as_mut())?;
+        let crop = DebugCrop {
+            class_name: "",
+            confidence: 1.0,
+            bbox,
+        };
+        embed_one(session, rgb, width, height, &crop).ok()?
+    };
+    let guard = lock(&REFERENCES);
+    let mut best: Option<(String, f32)> = None;
+    for (ic, list) in &guard.vectors {
+        for reference in list {
+            let Some(score) = cosine(&values, reference) else {
+                continue;
+            };
+            let replace = match &best {
+                None => true,
+                Some((best_ic, best_score)) => {
+                    score > *best_score
+                        || ((score - *best_score).abs() < f32::EPSILON && ic < best_ic)
+                }
+            };
+            if replace {
+                best = Some((ic.clone(), score));
+            }
+        }
+    }
+    best
+}
+
 #[derive(Serialize, Deserialize)]
 struct ReferenceFile {
     version: u32,

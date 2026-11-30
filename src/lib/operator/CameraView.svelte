@@ -42,7 +42,7 @@ import {
 	extraPartCount,
 	hasUnexpected,
 } from "$lib/operator/verdict";
-import { useOperator } from "$lib/stores/operator";
+import { type LiveDemoBox, useOperator } from "$lib/stores/operator";
 
 const PREVIEW_CHANNEL = "ls-vision-camera-preview";
 
@@ -113,6 +113,22 @@ type DetectionMark = {
 	dimensions: DimensionMark[];
 };
 
+type LiveDemoMark = {
+	id: number;
+	color: string;
+	x: number;
+	y: number;
+	w: number;
+	h: number;
+	label: string;
+	labelX: number;
+	labelY: number;
+	labelW: number;
+	labelH: number;
+	labelInk: string;
+	slot?: number;
+};
+
 // OpenCV stored these as BGR.
 const PART_COLORS = [
 	"rgb(60, 180, 0)",
@@ -151,6 +167,29 @@ function colorForIc(ic: string): string {
 	return PART_COLORS[total % PART_COLORS.length];
 }
 
+function paneProjection(
+	paneWidth: number,
+	paneHeight: number,
+	frameWidth: number,
+	frameHeight: number,
+	zoom: { width: number; height: number } | null,
+): { scale: number; originX: number; originY: number } | null {
+	let scale = 1;
+	let originX = 0;
+	let originY = 0;
+	if (zoom) {
+		scale = zoom.width / paneWidth;
+	} else if (frameWidth > 0 && frameHeight > 0) {
+		scale = Math.min(frameWidth / paneWidth, frameHeight / paneHeight);
+		originX = (frameWidth - paneWidth * scale) / 2;
+		originY = (frameHeight - paneHeight * scale) / 2;
+	} else {
+		return null;
+	}
+	if (!Number.isFinite(scale) || scale <= 0) return null;
+	return { scale, originX, originY };
+}
+
 function detectionMarks(
 	snapshot: SnapshotView | null,
 	paneWidth: number,
@@ -170,19 +209,15 @@ function detectionMarks(
 	// so the stroke and the label font do not grow when the still is scaled.
 	if (!snapshot || paneWidth < 1 || paneHeight < 1 || detections.length === 0)
 		return [];
-	let scale = 1;
-	let originX = 0;
-	let originY = 0;
-	if (zoom) {
-		scale = zoom.width / paneWidth;
-	} else if (frameWidth > 0 && frameHeight > 0) {
-		scale = Math.min(frameWidth / paneWidth, frameHeight / paneHeight);
-		originX = (frameWidth - paneWidth * scale) / 2;
-		originY = (frameHeight - paneHeight * scale) / 2;
-	} else {
-		return [];
-	}
-	if (!Number.isFinite(scale) || scale <= 0) return [];
+	const proj = paneProjection(
+		paneWidth,
+		paneHeight,
+		frameWidth,
+		frameHeight,
+		zoom,
+	);
+	if (!proj) return [];
+	const { scale, originX, originY } = proj;
 	const imageRight = originX + paneWidth * scale;
 	const imageBottom = originY + paneHeight * scale;
 	const marks: DetectionMark[] = [];
@@ -330,6 +365,104 @@ function detectionMarks(
 			rawSpanCount: rawSpanCount(item.metrology),
 			measureStatus: measured?.status ?? "",
 			dimensions,
+		});
+	}
+	return marks;
+}
+
+function liveDemoLabel(box: LiveDemoBox): {
+	label: string;
+	color: string;
+	labelInk: string;
+} {
+	if (box.dinoState === "done" && box.dinoMatch) {
+		if (box.dinoMatch.recognized) {
+			return {
+				label: box.dinoMatch.label,
+				color: "#10b981",
+				labelInk: "#052e16",
+			};
+		}
+		return {
+			label: `${box.ic} · No Match`,
+			color: "#f59e0b",
+			labelInk: "#171717",
+		};
+	}
+	return {
+		label: `${box.ic} ${Math.round(box.confidence * 100)}%`,
+		color: box.slot ? slotColor(box.slot).stroke : colorForIc(box.ic),
+		labelInk: "#ffffff",
+	};
+}
+
+function liveDemoMarks(
+	liveDemo: boolean,
+	snapshot: SnapshotView | null,
+	paneWidth: number,
+	paneHeight: number,
+	frameWidth: number,
+	frameHeight: number,
+	boxes: LiveDemoBox[],
+	zoom: { width: number; height: number } | null,
+): LiveDemoMark[] {
+	if (
+		!liveDemo ||
+		snapshot ||
+		paneWidth < 1 ||
+		paneHeight < 1 ||
+		boxes.length === 0
+	)
+		return [];
+	const proj = paneProjection(
+		paneWidth,
+		paneHeight,
+		frameWidth,
+		frameHeight,
+		zoom,
+	);
+	if (!proj) return [];
+	const { scale, originX, originY } = proj;
+	const imageRight = originX + paneWidth * scale;
+	const imageBottom = originY + paneHeight * scale;
+	const marks: LiveDemoMark[] = [];
+	const ordered = [...boxes].sort((a, b) => a.confidence - b.confidence);
+	for (const box of ordered) {
+		const [nx1, ny1, nx2, ny2] = box.bbox;
+		const x1 = Math.max(0, Math.min(paneWidth, nx1 * paneWidth));
+		const y1 = Math.max(0, Math.min(paneHeight, ny1 * paneHeight));
+		const x2 = Math.max(0, Math.min(paneWidth, nx2 * paneWidth));
+		const y2 = Math.max(0, Math.min(paneHeight, ny2 * paneHeight));
+		if (x2 <= x1 || y2 <= y1) continue;
+		const x = originX + x1 * scale;
+		const y = originY + y1 * scale;
+		const w = (x2 - x1) * scale;
+		const h = (y2 - y1) * scale;
+		const { label, color, labelInk } = liveDemoLabel(box);
+		const labelW =
+			Math.ceil(label.length * LABEL_FONT * 0.62) + LABEL_PAD_X * 2;
+		const labelH = LABEL_FONT + LABEL_PAD_Y * 2;
+		let labelX = x;
+		let labelY = y - labelH;
+		if (labelY < originY) labelY = y;
+		if (labelX + labelW > imageRight)
+			labelX = Math.max(originX, imageRight - labelW);
+		if (labelY + labelH > imageBottom)
+			labelY = Math.max(originY, imageBottom - labelH);
+		marks.push({
+			id: box.id,
+			color,
+			x,
+			y,
+			w,
+			h,
+			label,
+			labelX,
+			labelY,
+			labelW,
+			labelH,
+			labelInk,
+			slot: box.slot,
 		});
 	}
 	return marks;
@@ -506,6 +639,17 @@ $: snapshotMarks = detectionMarks(
 	$operator.detectState === "done" ? hoveredKey : "",
 );
 
+$: liveMarks = liveDemoMarks(
+	$operator.liveDemo,
+	$operator.snapshot,
+	$operator.paneWidth,
+	$operator.paneHeight,
+	$operator.frameWidth,
+	$operator.frameHeight,
+	$operator.liveDemoBoxes,
+	$zoom,
+);
+
 $: {
 	const token = $operator.snapshot?.takenAt ?? "";
 	if (token !== hoverSnapshot) {
@@ -516,7 +660,8 @@ $: {
 
 function snapshotPoint(event: PointerEvent): { x: number; y: number } | null {
 	const host = imageHost;
-	if (!host || !$operator.snapshot || $operator.detectState !== "done") return null;
+	if (!host || !$operator.snapshot || $operator.detectState !== "done")
+		return null;
 	const rect = host.getBoundingClientRect();
 	const viewW = $zoom ? $zoom.width : $operator.frameWidth;
 	const viewH = $zoom ? $zoom.height : $operator.frameHeight;
@@ -644,6 +789,8 @@ $: if (hoverStatus && hoverStatus !== loggedHover) {
 					</p>
 				{/if}
 			</div>
+		{:else if $operator.liveDemo && $operator.liveDemoMessage}
+			<p class="text-xs text-amber-200">{$operator.liveDemoMessage}</p>
 		{/if}
 	</div>
 	<div
@@ -754,7 +901,7 @@ $: if (hoverStatus && hoverStatus !== loggedHover) {
 						</svg>
 					{/if}
 				{/if}
-				{#if !$operator.snapshot && !$operator.drawing && !$operator.barcodeDrawing && $cameraFeedOn && $operator.paneWidth > 0 && $operator.paneHeight > 0}
+				{#if !$operator.snapshot && !$operator.liveDemo && !$operator.drawing && !$operator.barcodeDrawing && $cameraFeedOn && $operator.paneWidth > 0 && $operator.paneHeight > 0}
 					{@const box = $barcodeOverlay}
 					{#if box}
 						<svg
@@ -772,6 +919,76 @@ $: if (hoverStatus && hoverStatus !== loggedHover) {
 								stroke-width="2"
 								vector-effect="non-scaling-stroke"
 							/>
+						</svg>
+					{/if}
+				{/if}
+				{#if $operator.liveDemo && !$operator.snapshot && $operator.feedOn && $cameraFeedOn && $operator.paneWidth > 0 && $operator.paneHeight > 0 && liveMarks.length > 0}
+					{@const viewW = $zoom ? $zoom.width : $operator.frameWidth}
+					{@const viewH = $zoom ? $zoom.height : $operator.frameHeight}
+					{#if viewW > 0 && viewH > 0}
+						<svg
+							class="pointer-events-none absolute inset-0 z-[16] h-full w-full overflow-hidden"
+							style="pointer-events: none"
+							data-live-demo-overlay
+							viewBox="0 0 {viewW} {viewH}"
+							preserveAspectRatio="none"
+							overflow="hidden"
+							aria-hidden="true"
+						>
+							{#each liveMarks as mark (mark.id)}
+								<rect
+									x={mark.x}
+									y={mark.y}
+									width={mark.w}
+									height={mark.h}
+									fill="none"
+									stroke={mark.color}
+									stroke-width={BOX_STROKE}
+									pointer-events="none"
+								/>
+								<rect
+									x={mark.labelX}
+									y={mark.labelY}
+									width={mark.labelW}
+									height={mark.labelH}
+									fill={mark.color}
+									pointer-events="none"
+								/>
+								<text
+									x={mark.labelX + LABEL_PAD_X}
+									y={mark.labelY + mark.labelH / 2}
+									fill={mark.labelInk}
+									font-size={LABEL_FONT}
+									font-family="ui-monospace, monospace"
+									font-weight="600"
+									dominant-baseline="central"
+									pointer-events="none"
+								>
+									{mark.label}
+								</text>
+								{#if mark.slot}
+									<rect
+										x={mark.x}
+										y={mark.y}
+										width="14"
+										height="14"
+										fill={slotColor(mark.slot).stroke}
+										pointer-events="none"
+									/>
+									<text
+										x={mark.x + 7}
+										y={mark.y + 11}
+										fill="#0a0a0a"
+										font-size="10"
+										font-family="ui-monospace, monospace"
+										font-weight="700"
+										text-anchor="middle"
+										pointer-events="none"
+									>
+										{mark.slot}
+									</text>
+								{/if}
+							{/each}
 						</svg>
 					{/if}
 				{/if}
@@ -935,6 +1152,15 @@ $: if (hoverStatus && hoverStatus !== loggedHover) {
 		{:else if !$operator.feedOn}
 			<div class="absolute inset-0 flex items-center justify-center text-lg text-neutral-500">
 				Feed stopped
+			</div>
+		{/if}
+		{#if $operator.liveDemo && !$operator.snapshot && $operator.feedOn && $cameraFeedOn}
+			<div
+				class="pointer-events-none absolute left-3 top-3 z-20 inline-flex items-center gap-2 border border-emerald-500/80 bg-neutral-950/85 px-2.5 py-1 text-xs font-semibold uppercase tracking-widest text-emerald-300"
+				role="status"
+			>
+				<span class="h-2 w-2 shrink-0 rounded-full bg-emerald-400" aria-hidden="true"></span>
+				Live
 			</div>
 		{/if}
 		{#if $operator.snapshot}

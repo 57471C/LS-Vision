@@ -72,16 +72,20 @@ onDestroy(() => stop());
 				class="inline-flex min-h-9 items-center gap-2 border px-2.5 text-xs font-semibold uppercase tracking-wide {$operator.snapshot ||
 				$camerasMissing
 					? 'border-amber-700/80 bg-amber-950 text-amber-200'
-					: $operator.feedOn && $cameraFeedOn
-						? 'border-neutral-600 bg-neutral-800 text-neutral-100'
-						: 'border-neutral-700 bg-neutral-900 text-neutral-400'}"
+					: $operator.liveDemo && $operator.feedOn && $cameraFeedOn
+						? 'border-emerald-600/80 bg-emerald-950 text-emerald-200'
+						: $operator.feedOn && $cameraFeedOn
+							? 'border-neutral-600 bg-neutral-800 text-neutral-100'
+							: 'border-neutral-700 bg-neutral-900 text-neutral-400'}"
 			>
 				<span
 					class="h-2 w-2 shrink-0 {$operator.snapshot || $camerasMissing
 						? 'bg-amber-400'
-						: $operator.feedOn && $cameraFeedOn
-							? 'bg-green-400'
-							: 'bg-neutral-500'}"
+						: $operator.liveDemo && $operator.feedOn && $cameraFeedOn
+							? 'bg-emerald-400'
+							: $operator.feedOn && $cameraFeedOn
+								? 'bg-green-400'
+								: 'bg-neutral-500'}"
 					aria-hidden="true"
 				></span>
 				{$operator.snapshot
@@ -89,9 +93,11 @@ onDestroy(() => stop());
 					: $camerasMissing
 						? "No cameras found"
 						: $operator.feedOn && $cameraFeedOn
-							? $operator.barcodeScanDisabled
-								? "Streaming"
-								: `Streaming · ${$operator.streamLeft}s`
+							? $operator.liveDemo
+								? "Live demo"
+								: $operator.barcodeScanDisabled
+									? "Streaming"
+									: `Streaming · ${$operator.streamLeft}s`
 							: "Stream paused"}
 			</p>
 			{#if $operator.admin}
