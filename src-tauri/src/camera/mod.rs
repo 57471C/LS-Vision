@@ -234,7 +234,7 @@ mod pixels;
 mod pylon;
 
 pub use pylon::PylonBackend;
-use pixels::{encode_full_preview, encode_preview, rgb_frame};
+use pixels::{encode_full_preview, encode_preview, rgb_frame, rgb_preview_frame};
 #[cfg(test)]
 use pixels::{encode_frame, nv12_to_rgb, preview_size, scale_nv12, yuy2_to_rgb};
 use pylon::{exposure_config_to_us, handle_pylon_job};
@@ -512,6 +512,36 @@ pub fn capture_snapshot(
     state: tauri::State<crate::frame::FrameState>,
 ) -> Result<Value, String> {
     store_still(index, &state.latest)
+}
+
+/// Grab one latest frame as RGB for live demo inference.
+///
+/// Uses `still = true` so `capture_preview`'s slot is never consumed, and keeps
+/// `FrameState.latest` untouched for the normal snapshot/barcode flow.
+pub(crate) fn grab_live_rgb(
+    index: Option<u32>,
+    preview_res: bool,
+) -> Result<crate::frame::RawFrame, String> {
+    let index = index.unwrap_or_else(saved_index);
+    if index > 32 {
+        return Err("Camera index must be from 0 to 32.".to_string());
+    }
+    let frame = fetch_frame(index, true)?;
+    let (data, width, height) = use_frame(
+        &frame,
+        if preview_res {
+            rgb_preview_frame
+        } else {
+            rgb_frame
+        },
+    )?;
+    Ok(crate::frame::RawFrame {
+        width,
+        height,
+        channels: 3,
+        data,
+        timestamp_ms: timestamp_ms(),
+    })
 }
 
 /// Copy the still handle, convert it to RGB, and store that frame.
@@ -2720,5 +2750,34 @@ mod tests {
         let (nv12_jpeg, nfw, nfh) = encode_full_preview(&nv12_bytes, nv12_mode).unwrap();
         assert_eq!((nfw, nfh), (1920, 1080));
         assert!(nv12_jpeg.starts_with(&[0xFF, 0xD8]));
+    }
+
+    #[test]
+    fn rgb_preview_frame_scales_1080p_and_keeps_vga() {
+        let nv12_1080 = vec![64_u8; (1920 * 1080 * 3 / 2) as usize];
+        let mode_1080 = Mode {
+            index: 0,
+            width: 1920,
+            height: 1080,
+            fps_num: 30_000,
+            fps_den: 1000,
+            format: PixelFormat::Nv12,
+        };
+        let (rgb, rw, rh) = rgb_preview_frame(&nv12_1080, mode_1080).unwrap();
+        assert_eq!((rw, rh), (1280, 720));
+        assert_eq!(rgb.len(), 1280 * 720 * 3);
+
+        let rgb_vga = vec![90_u8; 640 * 480 * 3];
+        let mode_vga = Mode {
+            index: 0,
+            width: 640,
+            height: 480,
+            fps_num: 30_000,
+            fps_den: 1000,
+            format: PixelFormat::Rgb8,
+        };
+        let (vga, vw, vh) = rgb_preview_frame(&rgb_vga, mode_vga).unwrap();
+        assert_eq!((vw, vh), (640, 480));
+        assert_eq!(vga.len(), 640 * 480 * 3);
     }
 }

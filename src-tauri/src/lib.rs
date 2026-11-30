@@ -69,6 +69,8 @@ pub fn run() {
             training::save_training_image,
             training::save_detect_labels,
             detect::detect_image,
+            detect::detect_live_frame,
+            detect::match_live_box_dino,
             detect::benchmark_detect,
             detect::model_class_names,
             dinov2::dinov2_status,

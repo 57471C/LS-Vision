@@ -35,6 +35,7 @@ import {
 	consoleStamp,
 	isCameraOpenError,
 } from "$lib/operator/console";
+import { createLiveTracker, type LiveRawBox } from "$lib/operator/live-tracker";
 import { readMotionDelayMs } from "$lib/operator/motion-delay";
 import { assignResiduals } from "$lib/operator/residual";
 import { detectionCounts, inspectionVerdict } from "$lib/operator/verdict";
@@ -136,6 +137,11 @@ function attachSession(
 	let streamTimer: ReturnType<typeof setInterval> | null = null;
 	let liveGeneration = 0;
 	let liveRunning = false;
+	const LIVE_DEMO_INTERVAL_MS = 250;
+	const LIVE_DEMO_MIN_PAUSE_MS = 40;
+	let liveDemoGeneration = 0;
+	let liveDemoRunning = false;
+	const liveTracker = createLiveTracker();
 	let displayFps = 15;
 	let watchInFlight = false;
 	let pageAlive = true;
@@ -217,6 +223,7 @@ function attachSession(
 
 	function startWatch() {
 		if (
+			op.liveDemo ||
 			op.barcodeScanDisabled ||
 			op.snapshot ||
 			get(camerasMissing) ||
@@ -247,6 +254,184 @@ function attachSession(
 		op.livePainted = false;
 	}
 
+	function stopLiveDemo(resumeWatch = false) {
+		liveDemoGeneration += 1;
+		liveDemoRunning = false;
+		liveTracker.reset();
+		const wasOn = op.liveDemo;
+		op.liveDemo = false;
+		op.liveDemoBoxes = [];
+		op.liveDemoMessage = "";
+		if (
+			resumeWatch &&
+			wasOn &&
+			pageAlive &&
+			op.feedOn &&
+			!op.snapshot &&
+			!get(camerasMissing)
+		) {
+			startWatch();
+		}
+	}
+
+	function parseLiveBoxes(
+		detections: unknown,
+		width: number,
+		height: number,
+	): LiveRawBox[] {
+		if (!Array.isArray(detections) || width < 1 || height < 1) return [];
+		const out: LiveRawBox[] = [];
+		for (const item of detections) {
+			if (!item || typeof item !== "object") continue;
+			const row = item as {
+				ic?: unknown;
+				confidence?: unknown;
+				bbox?: unknown;
+				slot?: unknown;
+			};
+			if (typeof row.ic !== "string" || !row.ic) continue;
+			if (!Array.isArray(row.bbox) || row.bbox.length < 4) continue;
+			const [x1, y1, x2, y2] = row.bbox;
+			if (
+				![x1, y1, x2, y2].every(
+					(value) => typeof value === "number" && Number.isFinite(value),
+				)
+			) {
+				continue;
+			}
+			const confidence =
+				typeof row.confidence === "number" && Number.isFinite(row.confidence)
+					? row.confidence
+					: 0;
+			const slot = detectSlotNumber(row.slot) ?? undefined;
+			out.push({
+				ic: row.ic,
+				confidence,
+				bbox: [x1 / width, y1 / height, x2 / width, y2 / height],
+				...(slot !== undefined ? { slot } : {}),
+			});
+		}
+		return out;
+	}
+
+	async function runLiveDemo(gen: number) {
+		try {
+			while (gen === liveDemoGeneration && pageAlive && op.liveDemo) {
+				if (!op.feedOn || op.snapshot || !get(cameraFeedOn)) {
+					stopLiveDemo(false);
+					return;
+				}
+				if (!op.modelName.toLowerCase().endsWith(".onnx")) {
+					op.liveDemoMessage = `${op.modelName} is a .pt file. Choose an .onnx model for Live mode.`;
+					op.liveDemoBoxes = [];
+					await sleep(500);
+					continue;
+				}
+				const started = performance.now();
+				try {
+					const payload = await invoke<{
+						detections?: unknown;
+						width?: unknown;
+						height?: unknown;
+						message?: unknown;
+					}>("detect_live_frame", {
+						index: Number(op.cameraIndex),
+						previewRes: true,
+					});
+					if (gen !== liveDemoGeneration || !pageAlive || !op.liveDemo) return;
+					const message =
+						typeof payload.message === "string" ? payload.message.trim() : "";
+					if (message) {
+						op.liveDemoMessage = message;
+						op.liveDemoBoxes = [];
+						await sleep(400);
+						continue;
+					}
+					op.liveDemoMessage = "";
+					const frameW = typeof payload.width === "number" ? payload.width : 0;
+					const frameH =
+						typeof payload.height === "number" ? payload.height : 0;
+					const rawBoxes = parseLiveBoxes(payload.detections, frameW, frameH);
+					const now = performance.now();
+					op.liveDemoBoxes = liveTracker.update(rawBoxes, now);
+					const requests = liveTracker.takeDinoRequests(now);
+					for (const req of requests) {
+						if (gen !== liveDemoGeneration || !pageAlive || !op.liveDemo) {
+							return;
+						}
+						try {
+							const matched = await invoke<unknown>("match_live_box_dino", {
+								x1: req.bbox[0],
+								y1: req.bbox[1],
+								x2: req.bbox[2],
+								y2: req.bbox[3],
+							});
+							if (gen !== liveDemoGeneration || !pageAlive || !op.liveDemo) {
+								return;
+							}
+							const catalog = readCatalogMatch(matched) ?? {
+								recognized: false,
+								label: "No Match",
+								top: null,
+								runnersUp: [],
+							};
+							op.liveDemoBoxes = liveTracker.applyDinoResult(
+								req.id,
+								req.stillSince,
+								catalog,
+							);
+						} catch {
+							if (gen !== liveDemoGeneration || !pageAlive || !op.liveDemo) {
+								return;
+							}
+							op.liveDemoBoxes = liveTracker.applyDinoResult(
+								req.id,
+								req.stillSince,
+								null,
+							);
+						}
+					}
+				} catch (err: unknown) {
+					if (gen !== liveDemoGeneration || !pageAlive || !op.liveDemo) return;
+					op.liveDemoMessage = invokeError(err, "Live detection failed.");
+					op.liveDemoBoxes = [];
+					await sleep(400);
+					continue;
+				}
+				const elapsed = performance.now() - started;
+				const pause = Math.max(
+					LIVE_DEMO_MIN_PAUSE_MS,
+					LIVE_DEMO_INTERVAL_MS - elapsed,
+				);
+				await sleep(pause);
+			}
+		} finally {
+			if (liveDemoGeneration === gen) liveDemoRunning = false;
+		}
+	}
+
+	function startLiveDemo() {
+		if (!op.admin || !op.feedOn || get(camerasMissing)) return;
+		if (op.snapshot) resumeLiveFeed();
+		cancelRoiDraw();
+		cancelBarcodeDraw();
+		stopWatch();
+		liveTracker.reset();
+		op.liveDemoBoxes = [];
+		op.liveDemoMessage = "";
+		op.liveDemo = true;
+		startLive();
+		if (liveDemoRunning) liveDemoGeneration += 1;
+		const gen = ++liveDemoGeneration;
+		liveDemoRunning = true;
+		void runLiveDemo(gen);
+	}
+
+	function toggleLiveDemo() {
+		if (op.liveDemo) stopLiveDemo(true);
+		else startLiveDemo();
+	}
+
 	function showLiveFeed() {
 		if (get(camerasMissing)) return;
 		startLive();
@@ -264,6 +449,7 @@ function attachSession(
 		op.feedOn = !op.feedOn;
 		if (op.feedOn) showLiveFeed();
 		else {
+			stopLiveDemo(false);
 			stopLive();
 			stopWatch();
 		}
@@ -301,6 +487,7 @@ function attachSession(
 			takenAt: new Date().toLocaleTimeString(),
 			detected: false,
 		};
+		stopLiveDemo(false);
 		stopWatch();
 		stopLive();
 		return detectGeneration;
@@ -619,7 +806,10 @@ function attachSession(
 		if (typeof preview.previewWidth === "number" && preview.previewWidth > 0) {
 			previewWidth = preview.previewWidth;
 		}
-		if (typeof preview.previewHeight === "number" && preview.previewHeight > 0) {
+		if (
+			typeof preview.previewHeight === "number" &&
+			preview.previewHeight > 0
+		) {
 			previewHeight = preview.previewHeight;
 		}
 	}
@@ -1258,6 +1448,7 @@ function attachSession(
 	function stillWatches(index: number): boolean {
 		return (
 			pageAlive &&
+			!op.liveDemo &&
 			!op.loading &&
 			op.feedOn &&
 			!op.snapshot &&
@@ -1269,6 +1460,7 @@ function attachSession(
 
 	async function watchFeed() {
 		if (
+			op.liveDemo ||
 			op.barcodeScanDisabled ||
 			!op.feedOn ||
 			op.snapshot ||
@@ -1570,6 +1762,10 @@ function attachSession(
 				await invoke("save_local_config", { config });
 				if (!pageAlive || generation !== cameraSaveGeneration) return;
 				if (op.feedOn && !op.snapshot) showLiveFeed();
+				if (op.liveDemo) {
+					liveTracker.reset();
+					op.liveDemoBoxes = [];
+				}
 			} catch {
 				// The live view still uses the picked index. The next launch reads the last save.
 			} finally {
@@ -1588,6 +1784,7 @@ function attachSession(
 		if (!op.admin) {
 			op.modelMenuOpen = false;
 			op.consoleOpen = false;
+			stopLiveDemo(true);
 		}
 		void loadBarcodeRoi();
 		bomSourceReady = loadBomSource();
@@ -1685,6 +1882,10 @@ function attachSession(
 					: filename;
 			op.modelName = active;
 			op.modelMenuOpen = false;
+			if (op.liveDemo) {
+				liveTracker.reset();
+				op.liveDemoBoxes = [];
+			}
 			const notice = active.toLowerCase().endsWith(".onnx")
 				? `Saved. Active model is ${active}.`
 				: `${active} is a .pt file. Choose an .onnx model to detect parts.`;
@@ -2212,6 +2413,7 @@ function attachSession(
 		window.removeEventListener("focus", readAdminFlag);
 		frameObserver?.disconnect();
 		frameObserver = null;
+		stopLiveDemo(false);
 		stopWatch();
 		stopLive();
 	}
@@ -2451,7 +2653,7 @@ function attachSession(
 	}
 
 	async function runInspect() {
-		if (op.loading || op.detectState === "running") return;
+		if (op.loading || op.detectState === "running" || op.liveDemo) return;
 		await ensureBomSource();
 		if (!pageAlive || op.loading) return;
 		if (op.bomSource === "api") {
@@ -2479,7 +2681,7 @@ function attachSession(
 	}
 
 	async function decodeAndInspect() {
-		if (op.loading || op.detectState === "running") return;
+		if (op.loading || op.detectState === "running" || op.liveDemo) return;
 		await ensureBomSource();
 		await loadTestMode();
 		if (!pageAlive) return;
@@ -2542,6 +2744,7 @@ function attachSession(
 		saveCameraIndex,
 		decodeAndInspect,
 		toggleFeed,
+		toggleLiveDemo,
 		beginSetRoi,
 		clearDetectRoi,
 		setDetectSlot,

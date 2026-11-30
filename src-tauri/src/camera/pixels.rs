@@ -37,6 +37,35 @@ pub(super) fn rgb_frame(bytes: &[u8], mode: Mode) -> Result<(Vec<u8>, u32, u32),
     }
 }
 
+pub(super) fn rgb_preview_frame(bytes: &[u8], mode: Mode) -> Result<(Vec<u8>, u32, u32), String> {
+    if mode.format == PixelFormat::Nv12 {
+        let (preview_width, preview_height) = preview_size(mode.width, mode.height);
+        if preview_width == mode.width && preview_height == mode.height {
+            return Ok((
+                nv12_to_rgb(bytes, mode.width, mode.height)?,
+                preview_width,
+                preview_height,
+            ));
+        }
+        let scaled = scale_nv12(bytes, mode.width, mode.height, preview_width, preview_height)?;
+        return Ok((
+            nv12_to_rgb(&scaled, preview_width, preview_height)?,
+            preview_width,
+            preview_height,
+        ));
+    }
+    let (rgb, width, height) = rgb_frame(bytes, mode)?;
+    let (preview_width, preview_height) = preview_size(width, height);
+    if preview_width == width && preview_height == height {
+        return Ok((rgb, width, height));
+    }
+    Ok((
+        scale_rgb(&rgb, width, height, preview_width, preview_height)?,
+        preview_width,
+        preview_height,
+    ))
+}
+
 #[cfg(test)]
 pub(super) fn encode_frame(bytes: &[u8], mode: Mode) -> Result<Vec<u8>, String> {
     let (rgb, width, height) = match mode.format {

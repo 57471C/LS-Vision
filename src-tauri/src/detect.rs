@@ -178,6 +178,7 @@ struct LoadedModel {
 }
 
 static MODEL_CACHE: Mutex<Option<LoadedModel>> = Mutex::new(None);
+static LIVE_FRAME: Mutex<Option<RawFrame>> = Mutex::new(None);
 
 fn failure(message: &str) -> Value {
     json!({
@@ -2421,6 +2422,198 @@ pub async fn detect_image(
     })
     .await
     .map_err(|_| "Detect failed".to_string())?
+}
+
+fn live_failure(message: &str, width: u32, height: u32) -> Value {
+    json!({
+        "detections": [],
+        "width": width,
+        "height": height,
+        "message": message,
+    })
+}
+
+fn live_detection_json(item: &Detection, slot: Option<i32>) -> Value {
+    let mut value = json!({
+        "ic": item.ic,
+        "confidence": item.confidence,
+        "bbox": item.bbox,
+    });
+    if let Some(slot) = slot {
+        if let Some(object) = value.as_object_mut() {
+            object.insert("slot".to_string(), json!(slot));
+        }
+    }
+    value
+}
+
+fn detect_live_pixels(rgb: &[u8], width: u32, height: u32) -> Value {
+    let root = match local_config::project_root() {
+        Ok(root) => root,
+        Err(message) => return live_failure(&message, width, height),
+    };
+    let path = match active_onnx_path(&root) {
+        Ok(path) => path,
+        Err(message) => return live_failure(&model_status_message(&message), width, height),
+    };
+    let document = local_config::load_document(&root).ok();
+    let confidence = document
+        .as_ref()
+        .map(confidence_value)
+        .unwrap_or(DEFAULT_CONFIDENCE);
+    let plan = document
+        .as_ref()
+        .map(detect_plan)
+        .unwrap_or(DetectPlan::FullFrame);
+    let items = match plan {
+        DetectPlan::FullFrame => {
+            match run_inference(&path, rgb, width, height, None, confidence, document.as_ref()) {
+                Ok(found) => found
+                    .detections
+                    .iter()
+                    .map(|item| live_detection_json(item, None))
+                    .collect::<Vec<_>>(),
+                Err(message) => return live_failure(&model_status_message(&message), width, height),
+            }
+        }
+        DetectPlan::Idle => Vec::new(),
+        DetectPlan::Slots(slots) => {
+            let mut rows = Vec::new();
+            for (slot, roi) in slots {
+                match run_inference(
+                    &path,
+                    rgb,
+                    width,
+                    height,
+                    Some(&roi),
+                    confidence,
+                    document.as_ref(),
+                ) {
+                    Ok(found) => {
+                        for item in &found.detections {
+                            rows.push(live_detection_json(item, Some(slot)));
+                        }
+                    }
+                    Err(message) => {
+                        return live_failure(&model_status_message(&message), width, height);
+                    }
+                }
+            }
+            rows
+        }
+    };
+    json!({
+        "detections": items,
+        "width": width,
+        "height": height,
+        "message": Value::Null,
+    })
+}
+
+/// Detector-only inference on the latest live frame (preview resolution by default).
+/// Keeps `FrameState.latest` untouched so the normal snapshot/barcode path stays separate.
+#[tauri::command]
+pub async fn detect_live_frame(
+    index: Option<u32>,
+    preview_res: Option<bool>,
+) -> Result<Value, String> {
+    let use_preview = preview_res.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        let frame = match crate::camera::grab_live_rgb(index, use_preview) {
+            Ok(frame) => frame,
+            Err(err) => {
+                let mut body = live_failure(&err, 0, 0);
+                if let Some(object) = body.as_object_mut() {
+                    object.insert("elapsedMs".to_string(), json!(0));
+                }
+                return body;
+            }
+        };
+        let mut body = detect_live_pixels(&frame.data, frame.width, frame.height);
+        {
+            let mut guard = LIVE_FRAME.lock().unwrap_or_else(|err| err.into_inner());
+            *guard = Some(frame);
+        }
+        if let Some(object) = body.as_object_mut() {
+            object.insert(
+                "elapsedMs".to_string(),
+                json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+            );
+        }
+        body
+    })
+    .await
+    .map_err(|_| "Live detect failed".to_string())
+}
+
+fn unrecognized_live_match() -> crate::catalog::CatalogMatch {
+    crate::catalog::CatalogMatch {
+        recognized: false,
+        label: "No Match".to_string(),
+        top: None,
+        runners_up: Vec::new(),
+    }
+}
+
+/// Run DINOv2 matching on one settled box cropped from the latest `LIVE_FRAME`.
+/// Uses the installed DINOv2 catalogue first, falling back to `dinov2-references.json`.
+#[tauri::command]
+pub async fn match_live_box_dino(
+    catalog: tauri::State<'_, crate::catalog::CatalogStore>,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+) -> Result<crate::catalog::CatalogMatch, String> {
+    let entries = catalog.snapshot();
+    let frame = {
+        let guard = LIVE_FRAME.lock().unwrap_or_else(|err| err.into_inner());
+        guard.clone()
+    };
+    let matched = tauri::async_runtime::spawn_blocking(move || {
+        let Some(frame) = frame else {
+            return unrecognized_live_match();
+        };
+        if frame.channels != 3 || frame.width == 0 || frame.height == 0 {
+            return unrecognized_live_match();
+        }
+        let box_norm = [x1 as f32, y1 as f32, x2 as f32, y2 as f32];
+        if !entries.is_empty() {
+            return crate::catalog::match_normalized(
+                entries.as_ref(),
+                &frame.data,
+                frame.width,
+                frame.height,
+                box_norm,
+            );
+        }
+        let pixels = crate::catalog::normalized_to_pixels(box_norm, frame.width, frame.height);
+        let Some((ic, score)) =
+            crate::dinov2::match_best_reference(&frame.data, frame.width, frame.height, pixels)
+        else {
+            return unrecognized_live_match();
+        };
+        if score < crate::catalog::MATCH_THRESHOLD {
+            return unrecognized_live_match();
+        }
+        let pct = (f64::from(score) * 100.0).round().clamp(0.0, 100.0) as i32;
+        crate::catalog::CatalogMatch {
+            recognized: true,
+            label: format!("{ic} ({pct}%)"),
+            top: Some(crate::catalog::CatalogCandidate {
+                ic,
+                description: String::new(),
+                part_type: String::new(),
+                size: String::new(),
+                score,
+            }),
+            runners_up: Vec::new(),
+        }
+    })
+    .await
+    .map_err(|_| "Live DINOv2 match failed".to_string())?;
+    Ok(matched)
 }
 
 const BENCHMARK_RUNS: usize = 5;

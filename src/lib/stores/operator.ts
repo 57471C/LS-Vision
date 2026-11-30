@@ -8,9 +8,10 @@ import {
 } from "$lib/detect-rois";
 import type { MetrologyResult } from "$lib/metrology";
 import type { ConsoleLine } from "$lib/operator/console";
+import type { LiveDemoBox } from "$lib/operator/live-tracker";
 import type { Residual } from "$lib/operator/residual";
 
-export type { DetectRoi };
+export type { DetectRoi, LiveDemoBox };
 
 export type Part = { ic: string; des: string; qty: number };
 
@@ -129,6 +130,9 @@ export type OperatorState = {
 	streamLeft: number;
 	liveMessage: string;
 	livePainted: boolean;
+	liveDemo: boolean;
+	liveDemoBoxes: LiveDemoBox[];
+	liveDemoMessage: string;
 	erpName: string;
 	erpUrl: string;
 	erpOpen: boolean;
@@ -185,6 +189,9 @@ export function initialOperator(): OperatorState {
 		streamLeft: DEFAULT_SCAN_SECONDS,
 		liveMessage: "",
 		livePainted: false,
+		liveDemo: false,
+		liveDemoBoxes: [],
+		liveDemoMessage: "",
 		erpName: "",
 		erpUrl: "",
 		erpOpen: false,
@@ -275,6 +282,7 @@ export type OperatorSession = {
 	saveCameraIndex: (next: number) => Promise<void>;
 	decodeAndInspect: () => Promise<void>;
 	toggleFeed: () => void;
+	toggleLiveDemo: () => void;
 	beginSetRoi: () => void;
 	clearDetectRoi: () => void;
 	setDetectSlot: (slot: number) => void;
