@@ -40,6 +40,15 @@ import {
 	type PartRule,
 	parsePartRules,
 } from "$lib/part-composition";
+import CatalogueImportModals, {
+	type CropClassPrompt,
+	type CropLimitAction,
+} from "$lib/settings/CatalogueImportModals.svelte";
+import DatabaseSection, {
+	type AuthMode,
+	type BomSource,
+	type MssqlFields,
+} from "$lib/settings/DatabaseSection.svelte";
 import ReferencesModal from "$lib/settings/ReferencesModal.svelte";
 
 const DEV_PASSWORD = "admin";
@@ -48,9 +57,6 @@ const UNLOCK_KEY = "ls-vision-settings-open";
 const SECTION_KEY = "ls-vision-settings-section";
 const DEFAULT_SQL_DRIVER = "ODBC Driver 18 for SQL Server";
 
-type BomSource = "json" | "mssql" | "api";
-type AuthMode = "windows" | "sql";
-type MssqlFields = { server: string; database: string; user: string };
 type SettingsSection = "camera" | "capture" | "training" | "parts" | "database";
 type BarcodeRoi = { x: number; y: number; width: number; height: number };
 
@@ -125,15 +131,6 @@ let catalogueEpoch = 0;
 let replaceCatalogue = false;
 let replaceWarningOpen = false;
 let replaceCancel: HTMLButtonElement | null = null;
-type CropLimitAction = "truncate" | "override";
-type CropClassPrompt = {
-	ic: string;
-	count: number;
-	limit: number;
-	dropped: number;
-	recent: boolean;
-	thumbs: string[];
-};
 let cropPrompt: { token: number; classes: CropClassPrompt[] } | null = null;
 let cropChoices: Record<string, CropLimitAction> = {};
 let cropBusy = false;
@@ -2399,7 +2396,8 @@ function currentPylonSettings(): PylonSettings {
 			Number.isFinite(exposure) && exposure >= 1 && exposure <= 1_000_000
 				? exposure
 				: defaults.exposureTimeUs,
-		gainDb: Number.isFinite(gain) && gain >= 0 && gain <= 48 ? gain : defaults.gainDb,
+		gainDb:
+			Number.isFinite(gain) && gain >= 0 && gain <= 48 ? gain : defaults.gainDb,
 		pixelFormat:
 			format.length > 0 && format.length <= 32 ? format : defaults.pixelFormat,
 	};
@@ -4630,257 +4628,26 @@ onDestroy(() => {
 							{/if}
 						</form>
 					{:else}
-						<h2 id="settings-section-heading" class="text-lg font-semibold tracking-tight xl:col-span-2">
-							Database
-						</h2>
-						<form
-							class="flex flex-col gap-4 border border-neutral-700 bg-neutral-900 p-4"
-							on:submit|preventDefault={saveSource}
-						>
-							<fieldset class="flex flex-col gap-3">
-								<legend class="text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
-									BoM source
-								</legend>
-								<label class="flex items-center gap-3 text-base font-medium">
-									<input
-										class="h-4 w-4 accent-blue-500"
-										type="radio"
-										name="bom-source"
-										value="mssql"
-										bind:group={source}
-									/>
-									SQL
-									<span class="text-sm font-normal text-neutral-400">vision/bom_queries.sql</span>
-								</label>
-								<label class="flex items-center gap-3 text-base font-medium">
-									<input
-										class="h-4 w-4 accent-blue-500"
-										type="radio"
-										name="bom-source"
-										value="json"
-										bind:group={source}
-									/>
-									JSON
-									<span class="text-sm font-normal text-neutral-400">vision/sample-bom.json</span>
-								</label>
-								<label class="flex items-center gap-3 text-base font-medium">
-									<input
-										class="h-4 w-4 accent-blue-500"
-										type="radio"
-										name="bom-source"
-										value="api"
-										bind:group={source}
-									/>
-									API
-								</label>
-							</fieldset>
-
-							{#if source === "mssql"}
-								<div class="flex flex-col gap-3 border-t border-neutral-800 pt-4">
-									<fieldset class="flex flex-col gap-2">
-										<legend class="text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
-											Authentication
-										</legend>
-										<label class="flex items-center gap-3 text-base font-medium">
-											<input
-												class="h-4 w-4 accent-blue-500"
-												type="radio"
-												name="mssql-auth"
-												value="windows"
-												bind:group={auth}
-												on:change={onAuthChange}
-											/>
-											Windows Authentication
-										</label>
-										<label class="flex items-center gap-3 text-base font-medium">
-											<input
-												class="h-4 w-4 accent-blue-500"
-												type="radio"
-												name="mssql-auth"
-												value="sql"
-												bind:group={auth}
-												on:change={onAuthChange}
-											/>
-											SQL Server Authentication
-										</label>
-									</fieldset>
-									<div class="grid grid-cols-1 gap-3 xl:grid-cols-2">
-										<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
-											Server
-											<input
-												class="border border-neutral-600 bg-neutral-950 px-3 py-2 text-base font-medium normal-case tracking-normal text-neutral-100"
-												bind:value={mssql.server}
-												autocomplete="off"
-											/>
-										</label>
-										<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
-											Database
-											<input
-												class="border border-neutral-600 bg-neutral-950 px-3 py-2 text-base font-medium normal-case tracking-normal text-neutral-100"
-												bind:value={mssql.database}
-												autocomplete="off"
-											/>
-										</label>
-										<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
-											<span>
-												Username
-												{#if auth === "sql"}
-													<span class="font-normal normal-case tracking-normal text-red-400">Required</span>
-												{/if}
-											</span>
-											<input
-												class="border border-neutral-600 bg-neutral-950 px-3 py-2 text-base font-medium normal-case tracking-normal text-neutral-100 disabled:bg-neutral-800 disabled:text-neutral-500"
-												bind:value={mssql.user}
-												autocomplete="off"
-												disabled={auth === "windows"}
-												required={auth === "sql"}
-											/>
-										</label>
-										<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
-											<span>
-												Password
-												{#if auth === "sql"}
-													<span class="font-normal normal-case tracking-normal text-red-400">Required</span>
-												{/if}
-											</span>
-											<input
-												type="password"
-												class="border border-neutral-600 bg-neutral-950 px-3 py-2 text-base font-medium normal-case tracking-normal text-neutral-100 disabled:bg-neutral-800 disabled:text-neutral-500"
-												bind:value={mssqlPassword}
-												autocomplete="new-password"
-												disabled={auth === "windows"}
-												required={auth === "sql"}
-											/>
-										</label>
-									</div>
-									<p class="text-sm text-neutral-400">
-										Inspect runs the queries in vision/bom_queries.sql.
-									</p>
-								</div>
-							{:else if source === "api"}
-								<div class="flex flex-col gap-3 border-t border-neutral-800 pt-4">
-									<div class="grid grid-cols-1 gap-3 xl:grid-cols-2">
-										<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
-											Base URL
-											<input
-												type="url"
-												class="border border-neutral-600 bg-neutral-950 px-3 py-2 text-base font-medium normal-case tracking-normal text-neutral-100"
-												bind:value={apiBaseUrl}
-												autocomplete="off"
-												placeholder="https://"
-											/>
-										</label>
-										<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
-											Endpoint path
-											<input
-												class="border border-neutral-600 bg-neutral-950 px-3 py-2 text-base font-medium normal-case tracking-normal text-neutral-100"
-												bind:value={apiPath}
-												autocomplete="off"
-												placeholder="/bom"
-											/>
-										</label>
-									</div>
-									<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
-										API key
-										<input
-											type="password"
-											class="border border-neutral-600 bg-neutral-950 px-3 py-2 text-base font-medium normal-case tracking-normal text-neutral-100"
-											bind:value={apiKey}
-											autocomplete="new-password"
-										/>
-									</label>
-									<p class="text-sm text-neutral-400">
-										Stored with the other settings in the results database. Look up posts the job card number to this API.
-									</p>
-								</div>
-							{/if}
-
-							<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
-								Description endpoint
-								<input
-									class="border border-neutral-600 bg-neutral-950 px-3 py-2 text-base font-medium normal-case tracking-normal text-neutral-100"
-									bind:value={apiDescriptionPath}
-									autocomplete="off"
-									placeholder="/VisionAppApi/ListInventoryDescription"
-								/>
-							</label>
-							<p class="text-sm text-neutral-400">
-								Optional. Unexpected codes are posted to this path on the API base URL, with the API key. The description is shown on the Not in BoM list. Leave blank to show the code only.
-							</p>
-
-							<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
-								Results endpoint
-								<input
-									id="results-endpoint"
-									class="border border-neutral-600 bg-neutral-950 px-3 py-2 text-base font-medium normal-case tracking-normal text-neutral-100"
-									bind:value={resultsPath}
-									autocomplete="off"
-									placeholder="/VisionAppApi/SubmitResult"
-								/>
-							</label>
-							<p class="text-sm text-neutral-400">
-								Optional. Each saved inspection is posted here with the API base URL and API key. Leave blank to keep the result on this PC only.
-							</p>
-
-							<div class="flex flex-wrap items-center gap-2">
-								<button
-									type="submit"
-									class="inline-flex min-h-11 items-center border border-blue-500 bg-blue-600 px-4 text-sm font-semibold text-white disabled:border-neutral-700 disabled:bg-neutral-800 disabled:text-neutral-500"
-									disabled={saving}
-								>
-									{saving ? "Saving..." : "Save"}
-								</button>
-							</div>
-							{#if notice}
-								<p class="text-sm text-neutral-200">{notice}</p>
-							{/if}
-						</form>
-
-						<form
-							class="flex flex-col gap-4 border border-neutral-700 bg-neutral-900 p-4"
-							on:submit|preventDefault={saveErp}
-						>
-							<fieldset class="flex flex-col gap-3">
-								<legend class="text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
-									ERP
-								</legend>
-								<div class="grid grid-cols-1 gap-3 xl:grid-cols-2">
-									<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
-										Button name
-										<input
-											class="border border-neutral-600 bg-neutral-950 px-3 py-2 text-base font-medium normal-case tracking-normal text-neutral-100"
-											bind:value={erpName}
-											maxlength="40"
-											autocomplete="off"
-											placeholder="ERP"
-										/>
-									</label>
-									<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
-										URL
-										<input
-											type="url"
-											class="border border-neutral-600 bg-neutral-950 px-3 py-2 text-base font-medium normal-case tracking-normal text-neutral-100"
-											bind:value={erpUrl}
-											autocomplete="off"
-											placeholder="https://"
-										/>
-									</label>
-								</div>
-								<p class="text-sm text-neutral-400">
-									The operator page shows a button with this name. It slides the URL over the vision view. Leave the URL empty to hide the button.
-								</p>
-							</fieldset>
-							<button
-								type="submit"
-								class="inline-flex min-h-11 w-fit items-center border border-blue-500 bg-blue-600 px-4 text-sm font-semibold text-white disabled:border-neutral-700 disabled:bg-neutral-800 disabled:text-neutral-500"
-								disabled={savingErp}
-							>
-								{savingErp ? "Saving..." : "Save"}
-							</button>
-							{#if erpNotice}
-								<p class="text-sm text-neutral-200">{erpNotice}</p>
-							{/if}
-						</form>
+						<DatabaseSection
+							bind:source
+							bind:auth
+							bind:mssql
+							bind:mssqlPassword
+							bind:apiBaseUrl
+							bind:apiPath
+							bind:apiKey
+							bind:apiDescriptionPath
+							bind:resultsPath
+							{saving}
+							{notice}
+							bind:erpName
+							bind:erpUrl
+							{savingErp}
+							{erpNotice}
+							onSaveSource={saveSource}
+							onAuthChange={onAuthChange}
+							onSaveErp={saveErp}
+						/>
 					{/if}
 				</div>
 			</main>
@@ -4892,158 +4659,21 @@ onDestroy(() => {
 	<ReferencesModal epoch={catalogueEpoch} on:close={closeReferences} />
 {/if}
 
-{#if replaceWarningOpen}
-	<div
-		class="fixed inset-0 z-[70] flex items-center justify-center bg-black/70 p-4"
-		on:click={cancelReplaceCatalogue}
-	>
-		<div
-			class="flex w-full max-w-lg flex-col border border-neutral-700 bg-neutral-900 p-4"
-			role="dialog"
-			aria-modal="true"
-			aria-labelledby="replace-catalogue-title"
-			on:click|stopPropagation
-		>
-			<h2 id="replace-catalogue-title" class="text-lg font-semibold tracking-tight">
-				Fully replace catalogue
-			</h2>
-			<p class="mt-3 text-sm text-neutral-200">
-				This will replace the entire catalogue. All admin-added crops and any parts not in this tar will be permanently removed. Continue?
-			</p>
-			<div class="mt-4 flex justify-end gap-2">
-				<button
-					type="button"
-					bind:this={replaceCancel}
-					class="inline-flex min-h-11 items-center border border-neutral-600 bg-neutral-800 px-4 text-sm font-semibold text-neutral-100"
-					on:click={cancelReplaceCatalogue}
-				>
-					Cancel
-				</button>
-				<button
-					type="button"
-					class="inline-flex min-h-11 items-center border border-red-800 bg-red-950 px-4 text-sm font-semibold text-red-100"
-					on:click={confirmReplaceCatalogue}
-				>
-					Replace
-				</button>
-			</div>
-		</div>
-	</div>
-{/if}
-
-{#if cropPrompt}
-	<div
-		class="fixed inset-0 z-[80] flex items-center justify-center bg-black/70 p-4"
-		role="presentation"
-		on:click={() => {
-			if (!cropBusy) void cancelCropLimits();
-		}}
-	>
-		<div
-			class="flex max-h-[85vh] w-full max-w-2xl flex-col border border-neutral-700 bg-neutral-900 p-4"
-			role="dialog"
-			aria-modal="true"
-			aria-labelledby="crop-limit-title"
-			on:click|stopPropagation
-		>
-			<h2 id="crop-limit-title" class="text-lg font-semibold tracking-tight">
-				Crops over the limit
-			</h2>
-			<p class="mt-2 text-sm text-neutral-200">
-				These classes have more crops than their limit. The catalogue is already saved. Truncate removes the extra crops, keeping the most recent, or a sample when the archive has no dates. Keep all raises the limit for that class. Cancel leaves this catalogue in place.
-			</p>
-			<div class="mt-3 flex flex-wrap gap-2">
-				<button
-					type="button"
-					class="inline-flex min-h-11 items-center border border-neutral-600 bg-neutral-800 px-3 text-sm font-semibold text-neutral-100 disabled:border-neutral-800 disabled:text-neutral-600"
-					on:click={() => chooseAllCrops("truncate")}
-					disabled={cropBusy}
-				>
-					Truncate all
-				</button>
-				<button
-					type="button"
-					class="inline-flex min-h-11 items-center border border-neutral-600 bg-neutral-800 px-3 text-sm font-semibold text-neutral-100 disabled:border-neutral-800 disabled:text-neutral-600"
-					on:click={() => chooseAllCrops("override")}
-					disabled={cropBusy}
-				>
-					Keep all
-				</button>
-			</div>
-			<div class="mt-3 min-h-0 flex-1 overflow-auto">
-				{#each cropPrompt.classes as row, index (row.ic)}
-					<fieldset class="border-t border-neutral-800 py-3">
-						<legend class="font-mono text-sm text-neutral-100">{row.ic}</legend>
-						<p class="mt-1 text-sm text-neutral-300">
-							{row.count} crops, limit {row.limit}. Truncating drops {row.dropped}.
-						</p>
-						<p class="text-sm text-neutral-400">
-							{row.recent
-								? `Truncate keeps the ${row.limit} most recent crops.`
-								: `This class has no dates. Truncate keeps ${row.limit} crops.`}
-						</p>
-						<div class="mt-2 flex flex-wrap gap-1">
-							{#if row.thumbs.length === 0}
-								<p class="text-sm text-neutral-500">No preview</p>
-							{:else}
-								{#each row.thumbs as src, thumbIndex (`${row.ic}-${thumbIndex}`)}
-									<img
-										src={src}
-										alt="{row.ic} crop {thumbIndex + 1}"
-										class="h-16 w-16 border border-neutral-800 bg-neutral-950 object-contain"
-									/>
-								{/each}
-							{/if}
-						</div>
-						<div class="mt-2 flex flex-wrap gap-4">
-							<label class="flex items-center gap-2 text-sm text-neutral-100">
-								<input
-									type="radio"
-									name={`crop-limit-${index}`}
-									class="h-4 w-4 accent-blue-500"
-									checked={cropChoices[row.ic] === "truncate"}
-									on:change={() => chooseCrop(row.ic, "truncate")}
-									disabled={cropBusy}
-								/>
-								Truncate to {row.limit}
-							</label>
-							<label class="flex items-center gap-2 text-sm text-neutral-100">
-								<input
-									type="radio"
-									name={`crop-limit-${index}`}
-									class="h-4 w-4 accent-blue-500"
-									checked={cropChoices[row.ic] === "override"}
-									on:change={() => chooseCrop(row.ic, "override")}
-									disabled={cropBusy}
-								/>
-								Keep all {row.count}
-							</label>
-						</div>
-					</fieldset>
-				{/each}
-			</div>
-			<div class="mt-4 flex justify-end gap-2">
-				<button
-					type="button"
-					bind:this={cropCancel}
-					class="inline-flex min-h-11 items-center border border-neutral-600 bg-neutral-800 px-4 text-sm font-semibold text-neutral-100 disabled:border-neutral-800 disabled:text-neutral-600"
-					on:click={cancelCropLimits}
-					disabled={cropBusy}
-				>
-					Cancel
-				</button>
-				<button
-					type="button"
-					class="inline-flex min-h-11 items-center border border-blue-500 bg-blue-600 px-4 text-sm font-semibold text-white disabled:border-neutral-700 disabled:bg-neutral-800 disabled:text-neutral-500"
-					on:click={confirmCropLimits}
-					disabled={cropBusy || !choicesReady}
-				>
-					{cropBusy ? "Saving..." : "Continue"}
-				</button>
-			</div>
-		</div>
-	</div>
-{/if}
+<CatalogueImportModals
+	{replaceWarningOpen}
+	bind:replaceCancel
+	onCancelReplace={cancelReplaceCatalogue}
+	onConfirmReplace={confirmReplaceCatalogue}
+	{cropPrompt}
+	{cropChoices}
+	{cropBusy}
+	{choicesReady}
+	bind:cropCancel
+	onChooseAllCrops={chooseAllCrops}
+	onChooseCrop={chooseCrop}
+	onCancelCropLimits={cancelCropLimits}
+	onConfirmCropLimits={confirmCropLimits}
+/>
 
 {#if toastText}
 	<div
