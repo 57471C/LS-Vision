@@ -9,6 +9,7 @@ The main screen used on the bench.
 - The header shows the capture size and the canvas rate.
 - **Start feed** and **Stop feed** turn that preview on and off. Extra clicks are ignored for 1.52 seconds. While locked, the button reads Please wait, is disabled, and draws at half opacity.
 - **Measure**, beside Camera, draws a straight line on the live preview or the held snapshot. Each end is a 1px tick perpendicular to the line. The line shows its pixel length. When that camera has a scale from Settings > Camera > Preview, it also shows the length in millimetres. With no scale, it says "No scale set for this camera." Measure does not change the scale.
+- **Live** (shown only while admin is unlocked) runs continuous preview-resolution detection on the live camera stream without BoM tally, barcode lookup, or saving results. Moving boxes show plain detector boxes and labels; boxes that stay still for ~1 second trigger a DINOv2 match and show the matched IC and score. Turning Live off or stopping the feed returns to normal snapshot behaviour.
 - While detection is running, a green Detecting mark covers the camera pane. The results panel reads Detecting parts...
 
 ## Barcode and snapshot

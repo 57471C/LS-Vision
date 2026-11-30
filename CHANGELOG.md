@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.1
+
+- Added **Live Demo mode** to the operator view: admin-only `Live` button in the toolbar, preview-resolution detection loop with `Live` / `Live demo` status indicators, and ~1 second stillness tracking before running DINOv2 catalogue/reference matching on settled boxes while moving boxes remain plain detections (without BoM tally, barcode lookup, or results saving).
+- Auto-hide the bottom control bar in **Settings > Camera > Preview** and added a `Full res` / `Preview` toggle for full-sensor-resolution viewing during scale setup.
+- Modularized `src-tauri/src/camera/` (`pylon.rs`, `pixels.rs`, `session_windows.rs`, `session_stub.rs`) and extracted UI components under `src/lib/camera-preview/` and `src/lib/settings/`.
+
 ## 0.6.0
 
 - Added runtime-loaded Basler Pylon camera backend (`PylonBackend`) via `pylon-shimload` (no compile-time Pylon SDK linking), supporting device enumeration, index or optional serial selection, `RGB8`/`BGR8`/`Mono8`/`Bayer*8` conversion, and live exposure and gain updates.
