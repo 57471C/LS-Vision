@@ -35,6 +35,7 @@ use crate::vision::rfdetr::{self, DetectorChoice, DetectorKind, OutputPort};
 const DEFAULT_CONFIDENCE: f32 = 0.45;
 const MIN_CONFIDENCE: f32 = 0.15;
 const MAX_CONFIDENCE: f32 = 0.80;
+const MAX_PREVIEW_CONFIDENCE: f32 = 0.95;
 const DEFAULT_MATCH_THRESHOLD: f32 = 0.70;
 const MIN_MATCH_THRESHOLD: f32 = 0.50;
 const MAX_MATCH_THRESHOLD: f32 = 0.95;
@@ -65,10 +66,6 @@ struct Detection {
         skip_serializing_if = "Option::is_none"
     )]
     reference_match: Option<bool>,
-    /// Set when a preview detect holds this box for an admin reference save.
-    /// True when a finite embedding was kept. Absent on a normal inspection.
-    #[serde(default, rename = "embed", skip_serializing_if = "Option::is_none")]
-    embed: Option<bool>,
     /// Catalogue IC for this box. Absent only before matching runs.
     #[serde(
         default,
@@ -294,14 +291,13 @@ fn confidence_value(document: &Value) -> f32 {
     (number as f32).clamp(MIN_CONFIDENCE, MAX_CONFIDENCE)
 }
 
-/// Preview Detect may ask for a lower cutoff. Use the lower of that request
-/// and the saved value, still inside 0.15 to 0.80. A missing request keeps
-/// the saved value, which is what the operator barcode path does.
+/// Preview Detect may pass a custom confidence cut-off directly (0.15 to 0.95).
+/// A missing request keeps the saved value, which is what the operator barcode path does.
 fn chosen_confidence(saved: f32, requested: Option<f32>) -> f32 {
     let Some(requested) = requested.filter(|value| value.is_finite()) else {
         return saved;
     };
-    requested.clamp(MIN_CONFIDENCE, MAX_CONFIDENCE).min(saved)
+    requested.clamp(MIN_CONFIDENCE, MAX_PREVIEW_CONFIDENCE)
 }
 
 /// Saved `matchThreshold` in vision/config.local.json. Missing or invalid values use 0.70.
@@ -1023,7 +1019,6 @@ fn detections_from_output(
             confidence,
             bbox: round_sensor_box(sensor),
             reference_match: None,
-            embed: None,
             catalog_match: None,
             two_pass: None,
             metrology: None,
@@ -1707,7 +1702,6 @@ fn decoded_from_rfdetr(
             confidence,
             bbox: round_sensor_box(sensor),
             reference_match: None,
-            embed: None,
             catalog_match: None,
             two_pass: None,
             metrology: None,
@@ -2007,17 +2001,15 @@ fn detect_pixels(
                 document.as_ref(),
             ) {
                 Ok(mut found) => {
-                    let (dinov2, held) = log_dinov2_embeddings(
+                    let dinov2 = log_dinov2_embeddings(
                         rgb,
                         width,
                         height,
                         &mut found.detections,
                         capture_references,
                         cutoff,
-                        hold_references,
                     );
                     if hold_references {
-                        crate::dinov2::hold_embeddings(held);
                         crate::dinov2::hold_frame(rgb, width, height);
                     }
                     let feedback_n = feedback_count(dino_feedback, found.kind, document.as_ref());
@@ -2045,7 +2037,6 @@ fn detect_pixels(
         }
         DetectPlan::Idle => {
             if hold_references {
-                crate::dinov2::hold_embeddings(Vec::new());
                 crate::dinov2::clear_held_frame();
             }
             return Ok(json!([]));
@@ -2053,7 +2044,6 @@ fn detect_pixels(
         DetectPlan::Slots(slots) => slots,
     };
     let mut rows = Vec::with_capacity(slots.len());
-    let mut held_all = Vec::new();
     for (slot, roi) in slots {
         match run_inference(
             &path,
@@ -2065,18 +2055,14 @@ fn detect_pixels(
             document.as_ref(),
         ) {
             Ok(mut found) => {
-                let (dinov2, held) = log_dinov2_embeddings(
+                let dinov2 = log_dinov2_embeddings(
                     rgb,
                     width,
                     height,
                     &mut found.detections,
                     capture_references,
                     cutoff,
-                    hold_references,
                 );
-                if hold_references {
-                    held_all.extend(held);
-                }
                 let feedback_n = feedback_count(dino_feedback, found.kind, document.as_ref());
                 let mut catalog = attach_catalog(
                     rgb,
@@ -2105,7 +2091,6 @@ fn detect_pixels(
         }
     }
     if hold_references {
-        crate::dinov2::hold_embeddings(held_all);
         crate::dinov2::hold_frame(rgb, width, height);
     }
     Ok(Value::Array(rows))
@@ -2113,7 +2098,6 @@ fn detect_pixels(
 
 /// Confidence and NMS have already dropped the other boxes. A missing DINOv2
 /// session returns without a log and does not change these detections.
-/// When `hold` is set, each box keeps its vector for a later admin save.
 fn log_dinov2_embeddings(
     rgb: &[u8],
     width: u32,
@@ -2121,15 +2105,9 @@ fn log_dinov2_embeddings(
     detections: &mut [Detection],
     capture_references: bool,
     match_threshold: f32,
-    hold: bool,
-) -> (Vec<String>, Vec<Option<crate::dinov2::HeldEmbed>>) {
+) -> Vec<String> {
     if detections.is_empty() || !crate::dinov2::is_loaded() {
-        let held = if hold {
-            vec![None; detections.len()]
-        } else {
-            Vec::new()
-        };
-        return (Vec::new(), held);
+        return Vec::new();
     }
     let crops: Vec<crate::dinov2::DebugCrop<'_>> = detections
         .iter()
@@ -2147,25 +2125,12 @@ fn log_dinov2_embeddings(
         capture_references,
         match_threshold,
     );
-    let mut held = Vec::with_capacity(detections.len());
-    for (detection, (counted, values)) in detections
-        .iter_mut()
-        .zip(embedded.counted.into_iter().zip(embedded.vectors))
-    {
+    for (detection, counted) in detections.iter_mut().zip(embedded.counted) {
         if let Some(counts) = counted {
             detection.reference_match = Some(counts);
         }
-        if !hold {
-            continue;
-        }
-        let kept = values.and_then(|vector| held_embed(&detection.ic, vector));
-        detection.embed = Some(kept.is_some());
-        held.push(kept);
     }
-    if hold && held.len() < detections.len() {
-        held.resize_with(detections.len(), || None);
-    }
-    (embedded.lines, if hold { held } else { Vec::new() })
+    embedded.lines
 }
 
 /// Measure catalogue matches when Settings > Capture has metrology on.
@@ -2296,17 +2261,6 @@ fn percent_score(score: f32) -> i32 {
         return 0;
     }
     value.round().clamp(0.0, 100.0) as i32
-}
-
-fn held_embed(ic: &str, values: Vec<f32>) -> Option<crate::dinov2::HeldEmbed> {
-    let ic = ic.trim();
-    if ic.is_empty() || values.is_empty() || values.iter().any(|value| !value.is_finite()) {
-        return None;
-    }
-    Some(crate::dinov2::HeldEmbed {
-        ic: ic.to_string(),
-        values,
-    })
 }
 
 fn detect_raw(
@@ -2974,9 +2928,10 @@ mod tests {
         assert!((confidence_value(&json!({"confidence": 0.99})) - 0.80).abs() < 0.0001);
         assert!((confidence_value(&json!({"confidence": "nope"})) - 0.45).abs() < 0.0001);
         assert!((chosen_confidence(0.40, Some(0.30)) - 0.30).abs() < 0.0001);
-        assert!((chosen_confidence(0.20, Some(0.30)) - 0.20).abs() < 0.0001);
+        assert!((chosen_confidence(0.20, Some(0.65)) - 0.65).abs() < 0.0001);
         assert!((chosen_confidence(0.40, None) - 0.40).abs() < 0.0001);
         assert!((chosen_confidence(0.40, Some(0.05)) - 0.15).abs() < 0.0001);
+        assert!((chosen_confidence(0.40, Some(0.99)) - 0.95).abs() < 0.0001);
         assert!((chosen_confidence(0.40, Some(f32::NAN)) - 0.40).abs() < 0.0001);
         assert!((match_threshold(&Value::Null) - 0.70).abs() < 0.0001);
         assert!((match_threshold(&json!({"matchThreshold": 0.80})) - 0.80).abs() < 0.0001);
@@ -3005,7 +2960,6 @@ mod tests {
             confidence: 0.8,
             bbox: [0, 0, 10, 10],
             reference_match: None,
-            embed: None,
             catalog_match: None,
             two_pass: None,
             metrology: None,
@@ -3590,7 +3544,6 @@ mod tests {
             confidence: 0.9,
             bbox,
             reference_match: None,
-            embed: None,
             catalog_match: None,
             two_pass: Some(crate::catalog::TwoPassMatch {
                 bounding_box: bbox,
@@ -3711,7 +3664,6 @@ mod tests {
                     confidence: 0.4,
                     bbox,
                     reference_match: None,
-                    embed: None,
                     catalog_match: None,
                     two_pass: Some(crate::catalog::unrecognized_box(bbox)),
                     metrology: None,

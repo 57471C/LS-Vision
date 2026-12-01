@@ -29,7 +29,7 @@ use crate::inference::dino;
 mod matcher;
 
 pub(crate) use matcher::{
-    DinoHit, MatchStatus, TwoPassMatch, bom_ic_set, classify, unrecognized_box,
+    DinoHit, MatchStatus, TwoPassMatch, bom_ic_set, classify, top_hits, unrecognized_box,
 };
 
 /// A score below this is not a named part.

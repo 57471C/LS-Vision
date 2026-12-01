@@ -1,11 +1,16 @@
 <script lang="ts">
 // biome-ignore-all lint/correctness/noUnusedVariables: Biome 2.4 does not treat Svelte template references as uses
+// biome-ignore-all lint/correctness/noUnusedImports: Biome 2.4 does not treat Svelte template references as uses
+
+import type { DinoMatch } from "$lib/dino-feedback";
 
 export let captureMark: { ic: string } | null = null;
 export let captureImage = "";
 export let captureBusy = false;
 export let captureIc = "";
 export let captureNote = "";
+export let captureSuggestions: DinoMatch[] = [];
+export let captureSuggestionsBusy = false;
 export let classNames: string[] = [];
 export let onSaveCatalogueCrop: () => void;
 export let onCloseCatalogue: () => void;
@@ -41,7 +46,7 @@ export let onCancelSnapshot: () => void;
 		aria-label="Save catalogue crop"
 		on:pointerdown|stopPropagation
 	>
-		<div class="w-72 border border-neutral-700 bg-neutral-950 px-3 py-3">
+		<div class="w-80 max-w-full border border-neutral-700 bg-neutral-950 px-3 py-3">
 			<p class="text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
 				Catalogue
 			</p>
@@ -54,6 +59,49 @@ export let onCancelSnapshot: () => void;
 				/>
 			{:else if captureBusy}
 				<p class="mt-2 text-xs text-neutral-300">Reading the crop...</p>
+			{/if}
+			{#if captureSuggestions.length > 0}
+				<div class="mt-2">
+					<p class="text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
+						Closest matches
+					</p>
+					<ul class="mt-1 space-y-1">
+						{#each captureSuggestions as hit (hit.ic)}
+							<li>
+								<button
+									type="button"
+									class="w-full border px-2 py-1 text-left disabled:opacity-50 {captureIc.trim() ===
+									hit.ic
+										? 'border-blue-500 bg-blue-950/60'
+										: 'border-neutral-700 bg-neutral-900 hover:border-neutral-500'}"
+									disabled={captureBusy}
+									on:click={() => {
+										captureIc = hit.ic;
+									}}
+								>
+									<span class="flex items-baseline justify-between gap-2">
+										<span class="truncate font-mono text-xs font-semibold text-neutral-100">
+											{hit.ic}
+										</span>
+										<span class="shrink-0 font-mono text-xs tabular-nums text-neutral-300">
+											{hit.score.toFixed(2)}
+										</span>
+									</span>
+									{#if hit.description}
+										<span
+											class="block truncate text-xs text-neutral-400"
+											title={hit.description}
+										>
+											{hit.description}
+										</span>
+									{/if}
+								</button>
+							</li>
+						{/each}
+					</ul>
+				</div>
+			{:else if captureSuggestionsBusy}
+				<p class="mt-2 text-xs text-neutral-400">Finding closest matches...</p>
 			{/if}
 			<label
 				class="mt-2 flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400"

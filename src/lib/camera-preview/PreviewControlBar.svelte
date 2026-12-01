@@ -4,8 +4,10 @@
 export let barEl: HTMLDivElement | undefined = undefined;
 export let barVisible = false;
 export let snapshotOpen = false;
+export let cameraType: "uvc" | "pylon" = "uvc";
 export let exposureAbsolute = 156;
 export let gain = 0;
+export let detectConfidence = 0.45;
 export let savingControls = false;
 export let controlNotice = "";
 export let controlSaved = "";
@@ -26,6 +28,7 @@ export let onExposureChange: (event: Event) => void;
 export let onGainInput: (event: Event) => void;
 export let onGainChange: (event: Event) => void;
 export let onSaveControls: () => void;
+export let onConfidenceChange: (event: Event) => void;
 export let onFullResChange: (next: boolean) => void;
 export let onFocusInput: (event: Event) => void;
 export let onAutoFocus: () => void;
@@ -46,14 +49,14 @@ export let onDetect: () => void;
 			class="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-widest text-neutral-300"
 			for="preview-exposure"
 		>
-			Exposure
+			{cameraType === "pylon" ? "Exposure (µs)" : "Exposure"}
 			<input
 				id="preview-exposure"
 				type="number"
-				class="w-20 border border-neutral-600 bg-neutral-950 px-2 py-1 font-mono text-sm font-medium normal-case tracking-normal text-neutral-100"
-				min="-13"
-				max="20000"
-				step="1"
+				class="{cameraType === 'pylon' ? 'w-24' : 'w-20'} border border-neutral-600 bg-neutral-950 px-2 py-1 font-mono text-sm font-medium normal-case tracking-normal text-neutral-100"
+				min={cameraType === "pylon" ? 1 : -13}
+				max={cameraType === "pylon" ? 1000000 : 20000}
+				step={cameraType === "pylon" ? 100 : 1}
 				value={exposureAbsolute}
 				aria-label="Exposure"
 				disabled={snapshotOpen}
@@ -65,14 +68,14 @@ export let onDetect: () => void;
 			class="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-widest text-neutral-300"
 			for="preview-gain"
 		>
-			Gain
+			{cameraType === "pylon" ? "Gain (dB)" : "Gain"}
 			<input
 				id="preview-gain"
 				type="number"
 				class="w-16 border border-neutral-600 bg-neutral-950 px-2 py-1 font-mono text-sm font-medium normal-case tracking-normal text-neutral-100"
 				min="0"
-				max="255"
-				step="1"
+				max={cameraType === "pylon" ? 48 : 255}
+				step={cameraType === "pylon" ? 0.5 : 1}
 				value={gain}
 				aria-label="Gain"
 				disabled={snapshotOpen}
@@ -123,36 +126,57 @@ export let onDetect: () => void;
 		</div>
 	</div>
 	<div class="flex items-center gap-3">
-		<span class="shrink-0 text-[11px] font-semibold uppercase tracking-widest text-neutral-300">Focus</span>
-		<input
-			type="range"
-			class="focus-slider min-w-0 flex-1"
-			min="0"
-			max="100"
-			step="1"
-			value={focus}
-			style="--fill: {focus}%"
-			aria-label="Focus"
-			disabled={snapshotOpen}
-			on:input={onFocusInput}
-		/>
-		<button
-			type="button"
-			class="shrink-0 border border-neutral-500 bg-neutral-800 px-2 py-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-100 disabled:opacity-50"
-			aria-label="Autofocus"
-			disabled={snapshotOpen}
-			on:click={onAutoFocus}
-		>
-			Auto
-		</button>
-		<span class="w-8 shrink-0 text-right font-mono text-sm tabular-nums text-neutral-100">{focus}</span>
-		{#if focusStatus}
-			<span class="shrink-0 text-xs text-neutral-200">{focusStatus}</span>
-		{/if}
-		{#if focusNotice}
-			<span class="max-w-36 truncate text-xs text-amber-300" title={focusNotice}>{focusNotice}</span>
+		{#if cameraType === "uvc"}
+			<span class="shrink-0 text-[11px] font-semibold uppercase tracking-widest text-neutral-300">Focus</span>
+			<input
+				type="range"
+				class="focus-slider w-[150px] shrink-0"
+				min="0"
+				max="100"
+				step="1"
+				value={focus}
+				style="--fill: {focus}%"
+				aria-label="Focus"
+				disabled={snapshotOpen}
+				on:input={onFocusInput}
+			/>
+			<button
+				type="button"
+				class="shrink-0 border border-neutral-500 bg-neutral-800 px-2 py-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-100 disabled:opacity-50"
+				aria-label="Autofocus"
+				disabled={snapshotOpen}
+				on:click={onAutoFocus}
+			>
+				Auto
+			</button>
+			<span class="w-8 shrink-0 text-right font-mono text-sm tabular-nums text-neutral-100">{focus}</span>
+			{#if focusStatus}
+				<span class="shrink-0 text-xs text-neutral-200">{focusStatus}</span>
+			{/if}
+			{#if focusNotice}
+				<span class="max-w-36 truncate text-xs text-amber-300" title={focusNotice}>{focusNotice}</span>
+			{/if}
 		{/if}
 		<div class="ml-auto flex shrink-0 items-center gap-2">
+			<label
+				class="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-widest text-neutral-300"
+				for="preview-confidence"
+				title="Model confidence cut-off"
+			>
+				Conf
+				<input
+					id="preview-confidence"
+					type="number"
+					class="w-16 border border-neutral-600 bg-neutral-950 px-2 py-1 font-mono text-sm font-medium normal-case tracking-normal text-neutral-100"
+					min="0.15"
+					max="0.95"
+					step="0.05"
+					value={detectConfidence}
+					aria-label="Confidence cut-off"
+					disabled={detectBusy || snapshotOpen}
+					on:change={onConfidenceChange}
+				/>
+			</label>
 			<button
 				type="button"
 				class="inline-flex min-h-9 items-center gap-2 border border-blue-500 bg-blue-600 px-3 text-sm font-semibold text-white disabled:border-neutral-700 disabled:bg-neutral-800 disabled:text-neutral-500"

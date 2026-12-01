@@ -2472,6 +2472,7 @@ async function onCameraTypeChange() {
 	}
 	await loadCameraDevices();
 	await loadCameraModes();
+	postPreviewIndex(Number(cameraIndex), true);
 }
 
 async function onPylonSettingChange() {
@@ -2480,6 +2481,7 @@ async function onPylonSettingChange() {
 	try {
 		await persistCameraDriver(cameraType, nextPylon);
 		await applyPylonLive(nextPylon);
+		postPreviewIndex(Number(cameraIndex), true);
 	} catch (err: unknown) {
 		cameraNotice = errorMessage(err, "Could not save Pylon settings");
 	}
@@ -2614,7 +2616,7 @@ function showCamera(next: {
 
 async function applyShownCamera(notice: string) {
 	cancelCameraApply();
-	postPreviewIndex(Number(cameraIndex));
+	postPreviewIndex(Number(cameraIndex), true);
 	const id = ++cameraPushId;
 	await queueCameraPost(async () => {
 		if (id !== cameraPushId) return;
@@ -2879,7 +2881,7 @@ async function persistRotate180(rotate180: boolean) {
 
 function onDisplayFpsChange() {
 	cameraDisplayFps = readDisplayFps(cameraDisplayFps);
-	postPreviewIndex(Number(cameraIndex));
+	postPreviewIndex(Number(cameraIndex), true);
 	void persistDisplayFps(cameraDisplayFps);
 }
 
@@ -2941,6 +2943,7 @@ async function saveCamera() {
 			applyCamera(data);
 			rememberSaved();
 			cameraIndex = Number(cameraIndex);
+			postPreviewIndex(cameraIndex, true);
 			cameraNotice =
 				typeof data.message === "string" && data.message
 					? data.message
@@ -3116,12 +3119,13 @@ function onPreviewFocus(event: MessageEvent) {
 	cameraFileVersion += 1;
 }
 
-function postPreviewIndex(index: number) {
+function postPreviewIndex(index: number, sync = false) {
 	const channel = new BroadcastChannel(PREVIEW_CHANNEL);
 	channel.postMessage({
 		index,
 		displayFps: readDisplayFps(cameraDisplayFps),
 		admin: unlocked,
+		sync,
 	});
 	channel.close();
 }
@@ -3140,7 +3144,7 @@ function onCameraIndexChange() {
 		showCamera(record);
 		rememberSaved();
 	}
-	postPreviewIndex(next);
+	postPreviewIndex(next, true);
 	void switchToCamera(next, version);
 }
 
@@ -3164,7 +3168,7 @@ async function switchToCamera(next: number, version: number) {
 		return;
 	}
 	if (Number(cameraIndex) !== next) return;
-	postPreviewIndex(next);
+	postPreviewIndex(next, true);
 	await loadCameraModes();
 }
 
@@ -3192,7 +3196,7 @@ async function openPreview() {
 		if (existing) {
 			await existing.setAlwaysOnTop(true);
 			await existing.setFocus();
-			postPreviewIndex(index);
+			postPreviewIndex(index, true);
 			return;
 		}
 		const preview = new WebviewWindow(PREVIEW_LABEL, {
@@ -3207,7 +3211,7 @@ async function openPreview() {
 			devtools: true,
 		});
 		preview.once("tauri://created", () => {
-			postPreviewIndex(index);
+			postPreviewIndex(index, true);
 		});
 		preview.once("tauri://error", (event) => {
 			const payload = event.payload;
@@ -4777,7 +4781,11 @@ onDestroy(() => {
 </div>
 
 {#if catalogueOpen}
-	<ReferencesModal epoch={catalogueEpoch} on:close={closeReferences} />
+	<ReferencesModal
+		epoch={catalogueEpoch}
+		verifyPassword={(value) => value === DEV_PASSWORD}
+		on:close={closeReferences}
+	/>
 {/if}
 
 <CatalogueImportModals

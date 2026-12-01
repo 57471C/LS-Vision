@@ -5,13 +5,17 @@
 import { invoke } from "@tauri-apps/api/core";
 import { onDestroy, onMount, tick } from "svelte";
 import DetectionsPanel, {
+	type AssignRowNote,
 	type PreviewDetectionMark,
 } from "$lib/camera-preview/DetectionsPanel.svelte";
 import PreviewControlBar from "$lib/camera-preview/PreviewControlBar.svelte";
 import PreviewModals from "$lib/camera-preview/PreviewModals.svelte";
 import {
 	assignActiveCamera,
+	type CameraDriverType,
 	readCameraExposureGain,
+	readCameraType,
+	readPylonSettings,
 	readUvcSettings,
 	retainCameraSettings,
 	settingsForCamera,
@@ -21,7 +25,11 @@ import { catalogueMiss, readMatchThreshold } from "$lib/catalogue-capture";
 import DetectingOverlay from "$lib/DetectingOverlay.svelte";
 import DimensionMarks from "$lib/DimensionMarks.svelte";
 import { boxesFromDetect } from "$lib/detect-labels";
-import { type DinoMatch, dinoMatchLabel } from "$lib/dino-feedback";
+import {
+	type DinoMatch,
+	dinoMatchLabel,
+	readDinoMatches,
+} from "$lib/dino-feedback";
 import MeasureOverlay from "$lib/MeasureOverlay.svelte";
 import {
 	type CameraScale,
@@ -50,6 +58,7 @@ import {
 	type PreviewBox,
 } from "$lib/preview-detect";
 import { marqueeGesture, topMarkAt } from "$lib/preview-marquee";
+import ReferencesModal from "$lib/settings/ReferencesModal.svelte";
 
 const PREVIEW_CHANNEL = "ls-vision-camera-preview";
 const ADMIN_FLAG = "ls-vision-settings-open";
@@ -121,6 +130,8 @@ let snapshotFolder = "";
 let snapshotDay = "";
 let snapshotMessage = "";
 let snapshotSaved = "";
+let referencesOpen = false;
+let referencesEpoch = 0;
 
 type DetectMark = PreviewDetectionMark;
 
@@ -139,9 +150,9 @@ type Aim = {
 };
 
 const MIN_MARQUEE = 8;
-// Lower than a typical saved cutoff so this window can show boxes the
-// operator pass drops. Rust still keeps the saved value when that is lower.
-const PREVIEW_CONFIDENCE = 0.3;
+const DEFAULT_PREVIEW_CONFIDENCE = 0.45;
+const MIN_PREVIEW_CONFIDENCE = 0.15;
+const MAX_PREVIEW_CONFIDENCE = 0.95;
 
 const DETECT_COLORS = [
 	"rgb(60, 180, 0)",
@@ -166,21 +177,19 @@ let detectH = 0;
 let detectMarks: DetectMark[] = [];
 let detectNote = "";
 let admin = false;
-// The each block has to read this array itself. A helper is not redrawn when it changes.
-let selected: number[] = [];
-let saveBusy = false;
-let saveNote = "";
-let saveGeneration = 0;
 let matchThreshold = 0.7;
 let captureMark: DetectMark | null = null;
 let captureIc = "";
 let captureImage = "";
 let captureBusy = false;
 let captureNote = "";
+let captureSuggestions: DinoMatch[] = [];
+let captureSuggestionsBusy = false;
 let captureGen = 0;
 let cataloguePress: DetectMark | null = null;
 let chosenIc: Record<string, string> = {};
-let assignBusy = false;
+let assignBusyIndex: number | null = null;
+let assignNotes: Record<number, AssignRowNote> = {};
 let assignGen = 0;
 let sourceW = 0;
 let sourceH = 0;
@@ -372,8 +381,12 @@ let focusTimer: ReturnType<typeof setTimeout> | null = null;
 let focusLoadId = 0;
 let focusEpoch = 0;
 let focusChain: Promise<void> = Promise.resolve();
+let cameraType: CameraDriverType = "uvc";
+let pylonPixelFormat = "RGB8";
 let exposureAbsolute = 156;
 let gain = 0;
+let detectConfidence = DEFAULT_PREVIEW_CONFIDENCE;
+let confidencePinned = false;
 let savingControls = false;
 let controlNotice = "";
 let controlSaved = "";
@@ -416,13 +429,24 @@ function scheduleFocus(value: number) {
 	}, 80);
 }
 
-function sendFocus(cameraIndex: number, value: number) {
+function readPreviewConfidence(value: unknown): number {
+	const raw = Number(value);
+	if (!Number.isFinite(raw)) return DEFAULT_PREVIEW_CONFIDENCE;
+	const clamped = Math.min(
+		MAX_PREVIEW_CONFIDENCE,
+		Math.max(MIN_PREVIEW_CONFIDENCE, raw),
+	);
+	return Math.round(clamped * 100) / 100;
+}
+
+function sendFocus(cameraIndex: number, value: number, persist = true) {
 	const run = focusChain.then(async () => {
 		if (closed || cameraIndex !== index || focus !== value) return;
 		try {
 			const body = await invoke<PreviewBody>("set_camera_focus", {
 				index: cameraIndex,
 				focus: value,
+				persist,
 			});
 			if (closed || cameraIndex !== index || focus !== value) return;
 			if (body.status === "fail") {
@@ -430,9 +454,11 @@ function sendFocus(cameraIndex: number, value: number) {
 				return;
 			}
 			focusNotice = "";
-			const channel = new BroadcastChannel(PREVIEW_CHANNEL);
-			channel.postMessage({ index: cameraIndex, focus: value });
-			channel.close();
+			if (persist) {
+				const channel = new BroadcastChannel(PREVIEW_CHANNEL);
+				channel.postMessage({ index: cameraIndex, focus: value });
+				channel.close();
+			}
 		} catch (err: unknown) {
 			if (closed || cameraIndex !== index || focus !== value) return;
 			focusNotice = invokeMessage(err, "Could not set focus.");
@@ -444,33 +470,116 @@ function sendFocus(cameraIndex: number, value: number) {
 	);
 }
 
-async function applyStoredFocus(cameraIndex: number) {
+function sendPylonControls(
+	cameraIndex: number,
+	exposureUs: number,
+	gainDb: number,
+) {
+	const pixelFormat = pylonPixelFormat;
+	const run = focusChain.then(async () => {
+		if (
+			closed ||
+			cameraIndex !== index ||
+			cameraType !== "pylon" ||
+			exposureAbsolute !== exposureUs ||
+			gain !== gainDb
+		) {
+			return;
+		}
+		try {
+			const body = await invoke<PreviewBody>("apply_pylon_settings", {
+				exposureTimeUs: exposureUs,
+				gainDb,
+				pixelFormat,
+			});
+			if (
+				closed ||
+				cameraIndex !== index ||
+				exposureAbsolute !== exposureUs ||
+				gain !== gainDb
+			) {
+				return;
+			}
+			if (body.status === "fail") {
+				controlNotice = body.message || "Could not apply Pylon settings.";
+			}
+		} catch (err: unknown) {
+			if (
+				closed ||
+				cameraIndex !== index ||
+				exposureAbsolute !== exposureUs ||
+				gain !== gainDb
+			) {
+				return;
+			}
+			controlNotice = invokeMessage(err, "Could not apply Pylon settings.");
+		}
+	});
+	focusChain = run.then(
+		() => undefined,
+		() => undefined,
+	);
+}
+
+async function importCameraSettings(cameraIndex: number) {
 	const loadId = ++focusLoadId;
+	const scaleToken = ++scaleLoadId;
+	let nextType: CameraDriverType = "uvc";
 	let stored: number | null = null;
 	let uvc: UvcSettings = readUvcSettings(null);
 	let savedControls = readCameraExposureGain(null, cameraIndex);
+	let nextPylon = readPylonSettings(null);
+	let camSettings = settingsForCamera(null, cameraIndex);
+	let nextConfidence = DEFAULT_PREVIEW_CONFIDENCE;
 	try {
-		const config = await invoke<{ camera?: unknown }>("load_local_config");
+		const config = await invoke<{ camera?: unknown; confidence?: unknown }>(
+			"load_local_config",
+		);
+		nextType = readCameraType(config.camera);
+		camSettings = settingsForCamera(config.camera, cameraIndex);
 		stored = readStoredFocus(config.camera, cameraIndex);
 		uvc = readUvcSettings(config.camera);
 		savedControls = readCameraExposureGain(config.camera, cameraIndex);
+		nextPylon = readPylonSettings(config.camera);
+		nextConfidence = readPreviewConfidence(config.confidence);
 	} catch {
 		stored = null;
 	}
 	if (closed || loadId !== focusLoadId || cameraIndex !== index) return;
-	exposureAbsolute = savedControls.exposureAbsolute;
-	gain = savedControls.gain;
+	if (!displayFpsPinned && camSettings.displayFps !== displayFps) {
+		displayFps = camSettings.displayFps;
+		paintStamps.length = 0;
+		canvasFps = "";
+	}
+	if (scaleToken === scaleLoadId) {
+		scale = camSettings.scale;
+	}
+	if (!confidencePinned) {
+		detectConfidence = nextConfidence;
+	}
+	cameraType = nextType;
+	pylonPixelFormat = nextPylon.pixelFormat;
 	controlNotice = "";
 	controlSaved = "";
 	focusNotice = "";
+	if (nextType === "pylon") {
+		exposureAbsolute = nextPylon.exposureTimeUs;
+		gain = nextPylon.gainDb;
+		focus = 50;
+		focusStatus = "";
+		sendPylonControls(cameraIndex, nextPylon.exposureTimeUs, nextPylon.gainDb);
+		return;
+	}
+	exposureAbsolute = savedControls.exposureAbsolute;
+	gain = savedControls.gain;
 	if (stored !== null) {
 		focus = stored;
 		focusStatus = "";
-		sendFocus(cameraIndex, stored);
+		sendFocus(cameraIndex, stored, false);
 	} else if (!uvc.autoFocus) {
 		focus = uvc.focusAbsolute;
 		focusStatus = "";
-		sendFocus(cameraIndex, uvc.focusAbsolute);
+		sendFocus(cameraIndex, uvc.focusAbsolute, false);
 	} else {
 		focus = 50;
 		focusStatus = "Autofocus";
@@ -527,55 +636,78 @@ function sendGain(cameraIndex: number, value: number) {
 	);
 }
 
+function validExposureValue(raw: number): boolean {
+	if (!Number.isFinite(raw)) return false;
+	if (cameraType === "pylon") return raw >= 1 && raw <= 1_000_000;
+	return Number.isInteger(raw) && raw >= -13 && raw <= 20_000;
+}
+
+function validGainValue(raw: number): boolean {
+	if (!Number.isFinite(raw)) return false;
+	if (cameraType === "pylon") return raw >= 0 && raw <= 48;
+	return Number.isInteger(raw) && raw >= 0 && raw <= 255;
+}
+
 function onExposureInput(event: Event) {
 	const raw = Number((event.currentTarget as HTMLInputElement).value);
-	if (!Number.isInteger(raw) || raw < -13 || raw > 20000 || snapshotOpen)
-		return;
+	if (!validExposureValue(raw) || snapshotOpen) return;
 	exposureAbsolute = raw;
 	controlSaved = "";
 }
 
 function onExposureChange(event: Event) {
 	const raw = Number((event.currentTarget as HTMLInputElement).value);
-	if (!Number.isInteger(raw) || raw < -13 || raw > 20000 || snapshotOpen)
-		return;
+	if (!validExposureValue(raw) || snapshotOpen) return;
 	exposureAbsolute = raw;
 	controlNotice = "";
 	controlSaved = "";
-	sendExposure(index, raw);
+	if (cameraType === "pylon") sendPylonControls(index, raw, gain);
+	else sendExposure(index, raw);
 }
 
 function onGainInput(event: Event) {
 	const raw = Number((event.currentTarget as HTMLInputElement).value);
-	if (!Number.isInteger(raw) || raw < 0 || raw > 255 || snapshotOpen) return;
+	if (!validGainValue(raw) || snapshotOpen) return;
 	gain = raw;
 	controlSaved = "";
 }
 
 function onGainChange(event: Event) {
 	const raw = Number((event.currentTarget as HTMLInputElement).value);
-	if (!Number.isInteger(raw) || raw < 0 || raw > 255 || snapshotOpen) return;
+	if (!validGainValue(raw) || snapshotOpen) return;
 	gain = raw;
 	controlNotice = "";
 	controlSaved = "";
-	sendGain(index, raw);
+	if (cameraType === "pylon") sendPylonControls(index, exposureAbsolute, raw);
+	else sendGain(index, raw);
+}
+
+function onConfidenceChange(event: Event) {
+	const input = event.currentTarget as HTMLInputElement;
+	const next = readPreviewConfidence(input.value);
+	detectConfidence = next;
+	confidencePinned = true;
+	input.value = String(next);
 }
 
 function saveControls() {
 	if (snapshotOpen || savingControls) return;
-	if (
-		!Number.isInteger(exposureAbsolute) ||
-		exposureAbsolute < -13 ||
-		exposureAbsolute > 20000
-	) {
-		controlNotice = "Exposure must be from -13 to 20000.";
+	if (!validExposureValue(exposureAbsolute)) {
+		controlNotice =
+			cameraType === "pylon"
+				? "Exposure must be from 1 to 1000000 µs."
+				: "Exposure must be from -13 to 20000.";
 		return;
 	}
-	if (!Number.isFinite(gain) || gain < 0 || gain > 255) {
-		controlNotice = "Gain must be from 0 to 255.";
+	if (!validGainValue(gain)) {
+		controlNotice =
+			cameraType === "pylon"
+				? "Gain must be from 0 to 48 dB."
+				: "Gain must be from 0 to 255.";
 		return;
 	}
 	const cameraIndex = index;
+	const driverType = cameraType;
 	const nextExposure = exposureAbsolute;
 	const nextGain = gain;
 	savingControls = true;
@@ -583,11 +715,19 @@ function saveControls() {
 	controlSaved = "";
 	const run = focusChain.then(async () => {
 		try {
-			const body = await invoke<PreviewBody>("save_camera_exposure_gain", {
-				index: cameraIndex,
-				exposureAbsolute: nextExposure,
-				gain: nextGain,
-			});
+			const args =
+				driverType === "pylon"
+					? {
+							index: cameraIndex,
+							exposureTimeUs: nextExposure,
+							gain: nextGain,
+						}
+					: {
+							index: cameraIndex,
+							exposureAbsolute: nextExposure,
+							gain: nextGain,
+						};
+			const body = await invoke<PreviewBody>("save_camera_exposure_gain", args);
 			if (closed) return;
 			if (body.status === "fail") {
 				controlNotice = body.message || "Could not save gain and exposure.";
@@ -670,7 +810,7 @@ function onFocusInput(event: Event) {
 }
 
 function onWheel(event: WheelEvent) {
-	if (!event.ctrlKey) return;
+	if (referencesOpen || !event.ctrlKey) return;
 	event.preventDefault();
 	zoomAt(event.clientX, event.clientY, event.deltaY);
 }
@@ -693,6 +833,7 @@ function releaseSpace() {
 }
 
 function onKeyDown(event: KeyboardEvent) {
+	if (referencesOpen) return;
 	if (event.code === "Space") {
 		if (snapshotOpen || typingTarget(event)) return;
 		event.preventDefault();
@@ -806,7 +947,7 @@ function previewPoint(event: PointerEvent): { x: number; y: number } | null {
 }
 
 function placeAim(clientX: number, clientY: number, keepOutside: boolean) {
-	if (!admin || !crosshairs || snapshotOpen || scaleModal) {
+	if (!admin || !crosshairs || snapshotOpen || scaleModal || referencesOpen) {
 		if (aim) aim = null;
 		return;
 	}
@@ -968,6 +1109,8 @@ function closeCatalogue() {
 	captureImage = "";
 	captureBusy = false;
 	captureNote = "";
+	captureSuggestions = [];
+	captureSuggestionsBusy = false;
 	cataloguePress = null;
 }
 
@@ -1060,10 +1203,6 @@ function onPointerUp(event: PointerEvent) {
 		void openCatalogueCapture(pressed);
 		return;
 	}
-	if (gesture.type === "select") {
-		toggleMark(gesture.index);
-		return;
-	}
 	if (gesture.type === "marquee" && draft) void commitMarquee(draft);
 }
 
@@ -1125,8 +1264,7 @@ function useIndex(next: number) {
 	}
 	resetView();
 	void retitle(next);
-	void loadStoredScale(next);
-	void applyStoredFocus(next);
+	void importCameraSettings(next);
 	generation += 1;
 	void runPreview(generation);
 }
@@ -1181,34 +1319,8 @@ async function runPreview(gen: number) {
 	}
 }
 
-async function loadStoredScale(cameraIndex: number) {
-	const loadId = ++scaleLoadId;
-	try {
-		const config = await invoke<{ camera?: unknown }>("load_local_config");
-		if (closed || loadId !== scaleLoadId || cameraIndex !== index) return;
-		scale = settingsForCamera(config.camera, cameraIndex).scale;
-	} catch {
-		if (closed || loadId !== scaleLoadId || cameraIndex !== index) return;
-		scale = null;
-	}
-}
-
-async function loadDisplayFps() {
-	const loadId = ++scaleLoadId;
-	try {
-		const config = await invoke<{ camera?: { displayFps?: unknown } }>(
-			"load_local_config",
-		);
-		if (!displayFpsPinned) {
-			displayFps = readDisplayFps(config.camera?.displayFps);
-		}
-		if (!closed && loadId === scaleLoadId) {
-			scale = settingsForCamera(config.camera, index).scale;
-		}
-	} catch {
-		if (!displayFpsPinned) displayFps = 15;
-	}
-	await applyStoredFocus(index);
+async function loadInitialSettings() {
+	await importCameraSettings(index);
 }
 
 function cancelScaleMode() {
@@ -1330,6 +1442,17 @@ async function confirmScale() {
 	}
 }
 
+function closeReferences() {
+	referencesOpen = false;
+}
+
+function openReferences() {
+	if (snapshotOpen) return;
+	cancelDraft();
+	referencesEpoch += 1;
+	referencesOpen = true;
+}
+
 $: scaleText = scale ? formatScale(scale, frameW) : "";
 $: measureLabel = measureLine
 	? formatReadout(measureReadout(lineLength(measureLine), frameW, scale))
@@ -1338,6 +1461,7 @@ $: lineActive =
 	(scaleMode || measureOn) &&
 	!scaleModal &&
 	!snapshotOpen &&
+	!referencesOpen &&
 	!spaceDown &&
 	!panning;
 $: overlayW = detectImage && detectW > 0 ? detectW : frameW;
@@ -1351,6 +1475,7 @@ $: marqueeHit =
 	!spaceDown &&
 	!panning &&
 	!snapshotOpen &&
+	!referencesOpen &&
 	!scaleModal &&
 	!captureMark;
 $: catalogueHit =
@@ -1360,6 +1485,7 @@ $: catalogueHit =
 	!spaceDown &&
 	!panning &&
 	!snapshotOpen &&
+	!referencesOpen &&
 	!scaleModal &&
 	!captureMark;
 
@@ -1497,11 +1623,10 @@ function clearDetect() {
 	detectMarks = [];
 	detectNote = "";
 	chosenIc = {};
+	assignGen += 1;
+	assignBusyIndex = null;
+	assignNotes = {};
 	closeCatalogue();
-	selected = [];
-	saveNote = "";
-	saveGeneration += 1;
-	saveBusy = false;
 	forgetMarquee("frame");
 }
 
@@ -1537,10 +1662,10 @@ async function runDetect() {
 	detectBusy = true;
 	detectNote = "";
 	chosenIc = {};
+	assignGen += 1;
+	assignBusyIndex = null;
+	assignNotes = {};
 	closeCatalogue();
-	selected = [];
-	saveNote = "";
-	saveGeneration += 1;
 	forgetMarquee("vector");
 	try {
 		const snap = await invoke<PreviewBody>("capture_snapshot", {
@@ -1558,7 +1683,7 @@ async function runDetect() {
 		}
 		const body = await invoke<unknown>("detect_image", {
 			holdReferences: true,
-			confidence: PREVIEW_CONFIDENCE,
+			confidence: detectConfidence,
 			dinoFeedback: true,
 		});
 		if (closed || gen !== detectGeneration || camera !== index) return;
@@ -1630,7 +1755,6 @@ async function runDetect() {
 function applyAdmin(next: boolean) {
 	admin = next;
 	if (!next) {
-		selected = [];
 		forgetMarquee("vector");
 		cancelScaleMode();
 		crosshairs = false;
@@ -1662,13 +1786,23 @@ function readAdmin(params: URLSearchParams): boolean {
 	return params.get("admin") === "1";
 }
 
-function toggleMark(index: number) {
-	if (!admin) return;
-	const mark = detectMarks.find((item) => item.index === index);
-	if (!mark?.embed) return;
-	selected = selected.includes(index)
-		? selected.filter((item) => item !== index)
-		: [...selected, index];
+async function loadCatalogueSuggestions(mark: DetectMark, gen: number) {
+	try {
+		const hits = await invoke<unknown>("suggest_catalogue_crop", {
+			x1: mark.sensor[0],
+			y1: mark.sensor[1],
+			x2: mark.sensor[2],
+			y2: mark.sensor[3],
+			limit: 5,
+		});
+		if (closed || gen !== captureGen) return;
+		captureSuggestions = readDinoMatches(hits);
+	} catch {
+		if (closed || gen !== captureGen) return;
+		captureSuggestions = [];
+	} finally {
+		if (gen === captureGen) captureSuggestionsBusy = false;
+	}
 }
 
 async function openCatalogueCapture(mark: DetectMark) {
@@ -1679,7 +1813,10 @@ async function openCatalogueCapture(mark: DetectMark) {
 	captureImage = "";
 	captureNote = "";
 	captureBusy = true;
+	captureSuggestions = [];
+	captureSuggestionsBusy = true;
 	if (classNames.length === 0) void loadClassNames();
+	void loadCatalogueSuggestions(mark, gen);
 	try {
 		const body = await invoke<{ image?: unknown }>("preview_catalogue_crop", {
 			x1: mark.sensor[0],
@@ -1746,12 +1883,22 @@ function chooseMatch(index: number, event: Event) {
 			: "";
 	if (!value) return;
 	chosenIc = { ...chosenIc, [String(index)]: value };
+	if (index in assignNotes) {
+		const next = { ...assignNotes };
+		delete next[index];
+		assignNotes = next;
+	}
 }
 
 async function assignAs(mark: DetectMark, ic: string) {
-	if (assignBusy || ic.trim().length === 0) return;
+	if (assignBusyIndex !== null || ic.trim().length === 0) return;
 	const gen = ++assignGen;
-	assignBusy = true;
+	assignBusyIndex = mark.index;
+	if (mark.index in assignNotes) {
+		const next = { ...assignNotes };
+		delete next[mark.index];
+		assignNotes = next;
+	}
 	try {
 		const result = await invoke<{ message?: unknown }>("save_catalogue_crop", {
 			ic,
@@ -1764,12 +1911,19 @@ async function assignAs(mark: DetectMark, ic: string) {
 		const message =
 			typeof result.message === "string" ? result.message.trim() : "";
 		const hit = mark.dinoMatches.find((item) => item.ic === ic);
-		detectNote = message || `Appended ${hit ? dinoMatchLabel(hit) : ic}.`;
+		const text = message || `Appended ${hit ? dinoMatchLabel(hit) : ic}.`;
+		detectNote = text;
+		assignNotes = { ...assignNotes, [mark.index]: { text, error: false } };
 	} catch (err: unknown) {
 		if (closed || gen !== assignGen) return;
-		detectNote = invokeMessage(err, "Could not save the crop.");
+		const errText = invokeMessage(err, "Could not save the crop.");
+		detectNote = errText;
+		assignNotes = {
+			...assignNotes,
+			[mark.index]: { text: errText, error: true },
+		};
 	} finally {
-		if (gen === assignGen) assignBusy = false;
+		if (gen === assignGen) assignBusyIndex = null;
 	}
 }
 
@@ -1852,28 +2006,6 @@ async function saveMarquee() {
 		marqueeNote = invokeMessage(err, "Could not save the crop.");
 	} finally {
 		if (gen === marqueeGen) marqueeBusy = false;
-	}
-}
-
-async function saveReferences() {
-	if (!admin || saveBusy || selected.length === 0) return;
-	const gen = saveGeneration;
-	const indices = selected.slice();
-	saveBusy = true;
-	saveNote = "";
-	try {
-		const message = await invoke<string>("save_detection_references", {
-			indices,
-			replace: false,
-		});
-		if (closed || gen !== saveGeneration) return;
-		saveNote = message.trim() || "Saved.";
-		selected = [];
-	} catch (err: unknown) {
-		if (closed || gen !== saveGeneration) return;
-		saveNote = invokeMessage(err, "Could not save the reference.");
-	} finally {
-		if (gen === saveGeneration) saveBusy = false;
 	}
 }
 
@@ -1966,7 +2098,12 @@ onMount(() => {
 			}
 		}
 		const next = readIndex(event.data?.index);
-		if (next !== null) useIndex(next);
+		if (next !== null && next !== index) {
+			useIndex(next);
+		} else if (event.data?.sync === true) {
+			displayFpsPinned = false;
+			void importCameraSettings(index);
+		}
 	};
 	channel.postMessage({ ready: true });
 	const page = pageEl;
@@ -1974,7 +2111,7 @@ onMount(() => {
 	const observer = new ResizeObserver(() => fitFrame());
 	if (viewportEl) observer.observe(viewportEl);
 	void refreshModel();
-	void loadDisplayFps().then(() => {
+	void loadInitialSettings().then(() => {
 		if (generation === 0) void runPreview(generation);
 	});
 	return () => {
@@ -2040,6 +2177,17 @@ onDestroy(() => {
 			{/if}
 		</div>
 		<div class="flex min-w-0 items-center gap-2">
+			<button
+				type="button"
+				class="inline-flex h-7 shrink-0 items-center border px-2 text-xs font-semibold {referencesOpen
+					? 'border-blue-500 bg-blue-600 text-white'
+					: 'border-neutral-600 bg-neutral-800 text-neutral-100'}"
+				aria-label="References"
+				disabled={snapshotOpen}
+				on:click={openReferences}
+			>
+				References
+			</button>
 			<button
 				type="button"
 				class="inline-flex h-7 shrink-0 items-center border px-2 text-xs font-semibold {measureOn
@@ -2237,19 +2385,6 @@ onDestroy(() => {
 			>
 				{#each detectMarks as mark, markIndex (`${markIndex}:${mark.ic}`)}
 					{@const dims = dimensionMarks(mark)}
-					{#if selected.includes(mark.index)}
-						<rect
-							x={mark.x}
-							y={mark.y}
-							width={mark.w}
-							height={mark.h}
-							fill="none"
-							stroke="#ffffff"
-							stroke-width="5"
-							vector-effect="non-scaling-stroke"
-							pointer-events="none"
-						/>
-					{/if}
 					<rect
 						x={mark.x}
 						y={mark.y}
@@ -2263,7 +2398,6 @@ onDestroy(() => {
 						pointer-events="none"
 						data-detection={mark.ic}
 						data-catalogue-miss={mark.catalogueMiss ? "true" : "false"}
-						data-selected={selected.includes(mark.index) ? "true" : "false"}
 					/>
 					<DimensionMarks marks={dims} />
 					<text
@@ -2302,17 +2436,13 @@ onDestroy(() => {
 			<DetectionsPanel
 				{detectMarks}
 				{admin}
-				{selected}
-				{assignBusy}
-				{saveBusy}
-				{saveNote}
+				{assignBusyIndex}
+				{assignNotes}
 				{selectedMatch}
 				{selectedIc}
-				onToggleMark={toggleMark}
 				onChooseMatch={chooseMatch}
 				onAssignAs={(mark, ic) => void assignAs(mark, ic)}
 				onOpenCatalogueCapture={openCatalogueCapture}
-				onSaveReferences={saveReferences}
 				onClearDetect={clearDetect}
 			/>
 			{#if admin && (marquee || marqueeNote)}
@@ -2399,8 +2529,10 @@ onDestroy(() => {
 			bind:barEl
 			{barVisible}
 			{snapshotOpen}
+			{cameraType}
 			{exposureAbsolute}
 			{gain}
+			{detectConfidence}
 			{savingControls}
 			{controlNotice}
 			{controlSaved}
@@ -2420,6 +2552,7 @@ onDestroy(() => {
 			onGainInput={onGainInput}
 			onGainChange={onGainChange}
 			onSaveControls={saveControls}
+			onConfidenceChange={onConfidenceChange}
 			onFullResChange={setFullRes}
 			onFocusInput={onFocusInput}
 			onAutoFocus={onAutoFocus}
@@ -2432,6 +2565,8 @@ onDestroy(() => {
 		{captureBusy}
 		bind:captureIc
 		{captureNote}
+		{captureSuggestions}
+		{captureSuggestionsBusy}
 		{classNames}
 		onSaveCatalogueCrop={saveCatalogueCrop}
 		onCloseCatalogue={closeCatalogue}
@@ -2453,4 +2588,10 @@ onDestroy(() => {
 		onConfirmSnapshot={confirmSnapshot}
 		onCancelSnapshot={cancelSnapshot}
 	/>
+	{#if referencesOpen}
+		<ReferencesModal
+			epoch={referencesEpoch}
+			on:close={closeReferences}
+		/>
+	{/if}
 </div>

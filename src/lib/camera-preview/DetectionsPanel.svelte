@@ -2,6 +2,11 @@
 import type { DinoMatch } from "$lib/dino-feedback";
 import type { MetrologySpan } from "$lib/metrology";
 
+export type AssignRowNote = {
+	text: string;
+	error: boolean;
+};
+
 export type PreviewDetectionMark = {
 	ic: string;
 	classIc: string;
@@ -30,18 +35,14 @@ import { dinoDisagrees, dinoMatchChoice } from "$lib/dino-feedback";
 
 export let detectMarks: PreviewDetectionMark[] = [];
 export let admin = false;
-export let selected: number[] = [];
-export let assignBusy = false;
-export let saveBusy = false;
-export let saveNote = "";
+export let assignBusyIndex: number | null = null;
+export let assignNotes: Record<number, AssignRowNote> = {};
 
 export let selectedMatch: (mark: PreviewDetectionMark) => DinoMatch | undefined;
 export let selectedIc: (mark: PreviewDetectionMark) => string;
-export let onToggleMark: (index: number) => void;
 export let onChooseMatch: (index: number, event: Event) => void;
 export let onAssignAs: (mark: PreviewDetectionMark, ic: string) => void;
 export let onOpenCatalogueCapture: (mark: PreviewDetectionMark) => void;
-export let onSaveReferences: () => void;
 export let onClearDetect: () => void;
 </script>
 
@@ -59,30 +60,17 @@ export let onClearDetect: () => void;
 			{#each detectMarks as mark, markIndex (`${markIndex}:${mark.ic}:${mark.confidence}`)}
 				{@const picked = selectedMatch(mark)}
 				{@const typeOff = dinoDisagrees(mark.classIc, picked ? [picked] : mark.dinoMatches)}
+				{@const rowBusy = assignBusyIndex === mark.index}
+				{@const rowNote = assignNotes[mark.index]}
 				<li>
-					{#if admin && mark.embed}
-						<button
-							type="button"
-							class="w-full px-1 text-left text-base font-semibold"
-							class:bg-neutral-800={selected.includes(mark.index)}
-							class:text-blue-300={typeOff}
-							class:text-neutral-100={!typeOff}
-							aria-pressed={selected.includes(mark.index)}
-							on:click={() => onToggleMark(mark.index)}
-						>
-							{mark.ic}
-							<span class="text-sm font-normal text-neutral-400">{mark.confidence.toFixed(2)}</span>
-						</button>
-					{:else}
-						<p
-							class="px-1 text-base font-semibold"
-							class:text-blue-300={typeOff}
-							class:text-neutral-100={!typeOff}
-						>
-							{mark.ic}
-							<span class="text-sm font-normal text-neutral-400">{mark.confidence.toFixed(2)}</span>
-						</p>
-					{/if}
+					<p
+						class="px-1 text-base font-semibold"
+						class:text-blue-300={typeOff}
+						class:text-neutral-100={!typeOff}
+					>
+						{mark.ic}
+						<span class="text-sm font-normal text-neutral-400">{mark.confidence.toFixed(2)}</span>
+					</p>
 					{#if mark.dinoMatches.length > 0}
 						<div class="mt-1 flex items-center gap-2">
 							<label class="min-w-0 flex-1" for={"dino-match-" + mark.index}>
@@ -102,13 +90,22 @@ export let onClearDetect: () => void;
 								<button
 									type="button"
 									class="shrink-0 border border-blue-500 bg-blue-600 px-3 py-1.5 text-sm font-semibold text-white disabled:border-neutral-700 disabled:bg-neutral-800 disabled:text-neutral-500"
-									disabled={assignBusy || selectedIc(mark).length === 0}
+									disabled={rowBusy || selectedIc(mark).length === 0}
 									on:click={() => onAssignAs(mark, selectedIc(mark))}
 								>
-									Append
+									{rowBusy ? "Saving..." : "Append"}
 								</button>
 							{/if}
 						</div>
+						{#if rowNote}
+							<p
+								class="mt-1 px-1 text-xs font-medium"
+								class:text-emerald-300={!rowNote.error}
+								class:text-red-300={rowNote.error}
+							>
+								{rowNote.text}
+							</p>
+						{/if}
 					{/if}
 					{#if mark.catalogueMiss}
 						<button
@@ -125,26 +122,6 @@ export let onClearDetect: () => void;
 				</li>
 			{/each}
 		</ul>
-	{/if}
-	{#if admin && detectMarks.some((mark) => mark.embed)}
-		<div class="mt-3">
-			<button
-				type="button"
-				class="border border-neutral-600 bg-neutral-800 px-2 py-1 text-xs font-semibold text-neutral-100 disabled:border-neutral-700 disabled:text-neutral-500"
-				disabled={saveBusy || selected.length === 0}
-				title="Appends these crops under the model class."
-				on:click={onSaveReferences}
-			>
-				{saveBusy ? "Saving..." : "Save as reference"}
-			</button>
-		</div>
-		{#if saveNote}
-			<p class="mt-1 text-xs text-neutral-200">{saveNote}</p>
-		{:else if selected.length === 0}
-			<p class="mt-1 text-xs text-neutral-400">Select one or more boxes to save a reference.</p>
-		{/if}
-	{:else if admin && detectMarks.length > 0}
-		<p class="mt-2 text-xs text-amber-200">DINOv2 is not loaded.</p>
 	{/if}
 	{#if admin}
 		<p class="mt-2 text-xs text-neutral-400">Drag a region to capture a missed part.</p>

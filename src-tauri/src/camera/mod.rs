@@ -641,7 +641,11 @@ pub fn capture_preview(index: Option<u32>, full_res: Option<bool>) -> Result<Val
 /// Set manual focus on the open camera. `focus` is 0–100. The value is
 /// stored only after the camera accepts it. Null stays autofocus.
 #[tauri::command]
-pub fn set_camera_focus(index: Option<u32>, focus: u32) -> Result<Value, String> {
+pub fn set_camera_focus(
+    index: Option<u32>,
+    focus: u32,
+    persist: Option<bool>,
+) -> Result<Value, String> {
     let index = index.unwrap_or_else(saved_index);
     if index > 32 {
         return Ok(fail("Camera index must be from 0 to 32."));
@@ -652,7 +656,9 @@ pub fn set_camera_focus(index: Option<u32>, focus: u32) -> Result<Value, String>
     if let Err(message) = submit_focus(index, FocusRequest::Manual(focus)) {
         return Ok(fail(&message));
     }
-    if let Err(message) = remember_focus(index, Some(focus)) {
+    if persist.unwrap_or(true)
+        && let Err(message) = remember_focus(index, Some(focus))
+    {
         return Ok(fail(&message));
     }
     Ok(json!({
@@ -793,77 +799,102 @@ pub fn set_camera_gain(
     }))
 }
 
-/// Persist `exposure_absolute` and `gain` for `index` and reapply both to the open device.
+/// Persist `exposure_absolute` (or `exposure_time_us` for Pylon) and `gain` for `index`
+/// and reapply both to the open device.
 #[tauri::command]
 pub fn save_camera_exposure_gain(
     index: Option<u32>,
-    exposure_absolute: i32,
+    exposure_absolute: Option<i32>,
     gain: f32,
+    exposure_time_us: Option<f32>,
 ) -> Result<Value, String> {
     let index = index.unwrap_or_else(saved_index);
     if index > 32 {
         return Ok(fail("Camera index must be from 0 to 32."));
     }
-    if !(-13..=20_000).contains(&exposure_absolute) {
-        return Ok(fail("Exposure must be from -13 to 20000."));
-    }
     if !gain.is_finite() || !(0.0..=255.0).contains(&gain) {
         return Ok(fail("Gain must be from 0 to 255."));
     }
     let driver = loaded_driver();
-    let is_pylon = driver.kind == CameraDriverKind::Pylon;
-    if let Err(message) = remember_exposure_gain(index, exposure_absolute, gain, is_pylon) {
+    if driver.kind == CameraDriverKind::Pylon {
+        let exp_us = if let Some(us) = exposure_time_us {
+            if !us.is_finite() || !(1.0..=1_000_000.0).contains(&us) {
+                return Ok(fail("Pylon exposure time must be from 1 to 1000000 µs."));
+            }
+            us
+        } else {
+            let abs = exposure_absolute.unwrap_or(driver.uvc.exposure_absolute);
+            if !(-13..=20_000).contains(&abs) {
+                return Ok(fail("Exposure must be from -13 to 20000."));
+            }
+            exposure_config_to_us(&ExposureConfig {
+                auto: false,
+                absolute: abs,
+            }) as f32
+        };
+        let gain_db = gain.clamp(0.0, 48.0);
+        if let Err(message) = remember_pylon_exposure_gain(exp_us, gain_db) {
+            return Ok(fail(&message));
+        }
+        let mut settings = driver.pylon;
+        settings.exposure_time_us = exp_us;
+        settings.gain_db = gain_db;
+        let mut warning = Value::Null;
+        let (tx, rx) = mpsc::channel();
+        if jobs()
+            .send(Job::PylonSettings {
+                settings,
+                reply: tx,
+            })
+            .is_err()
+        {
+            warning = json!("Camera thread stopped.");
+        } else {
+            match rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(message)) => warning = json!(message),
+                Err(_) => warning = json!("Camera thread stopped."),
+            }
+        }
+        return Ok(json!({
+            "status": "pass",
+            "index": index,
+            "exposureAbsolute": exp_us,
+            "gain": gain_db,
+            "appliedExposure": exp_us,
+            "appliedGain": gain_db,
+            "pylonSettings": {
+                "exposureTimeUs": exp_us,
+                "gainDb": gain_db,
+            },
+            "warning": warning,
+        }));
+    }
+    let exposure_absolute = exposure_absolute.unwrap_or(driver.uvc.exposure_absolute);
+    if !(-13..=20_000).contains(&exposure_absolute) {
+        return Ok(fail("Exposure must be from -13 to 20000."));
+    }
+    if let Err(message) = remember_exposure_gain(index, exposure_absolute, gain, false) {
         return Ok(fail(&message));
     }
     let mut warnings = Vec::new();
-    let (applied_exposure, applied_gain, pylon_settings) = if is_pylon {
-        let applied_exp = match apply_exposure(index, false, exposure_absolute) {
-            Ok(value) => Some(value),
-            Err(message) => {
-                warnings.push(message);
-                None
-            }
-        };
-        let gain_db = gain.clamp(0.0, 48.0);
-        let applied_g = match apply_gain(index, gain_db) {
-            Ok(value) => Some(value),
-            Err(message) => {
-                warnings.push(message);
-                None
-            }
-        };
-        let exposure_us = exposure_config_to_us(&ExposureConfig {
-            auto: false,
-            absolute: exposure_absolute,
-        }) as f32;
-        (
-            applied_exp,
-            applied_g,
-            Some(json!({
-                "exposureTimeUs": exposure_us,
-                "gainDb": gain_db,
-            })),
-        )
-    } else {
-        let mut backend = UvcBackend::new(index, driver.uvc);
-        let applied_exp = match backend.set_exposure(&ExposureConfig {
-            auto: false,
-            absolute: exposure_absolute,
-        }) {
-            Ok(()) => backend.applied(),
-            Err(error) => {
-                warnings.push(error.0);
-                None
-            }
-        };
-        let applied_g = match backend.set_gain(gain) {
-            Ok(()) => backend.applied(),
-            Err(error) => {
-                warnings.push(error.0);
-                None
-            }
-        };
-        (applied_exp, applied_g, None)
+    let mut backend = UvcBackend::new(index, driver.uvc);
+    let applied_exposure = match backend.set_exposure(&ExposureConfig {
+        auto: false,
+        absolute: exposure_absolute,
+    }) {
+        Ok(()) => backend.applied(),
+        Err(error) => {
+            warnings.push(error.0);
+            None
+        }
+    };
+    let applied_gain = match backend.set_gain(gain) {
+        Ok(()) => backend.applied(),
+        Err(error) => {
+            warnings.push(error.0);
+            None
+        }
     };
     let warning = if warnings.is_empty() {
         Value::Null
@@ -877,7 +908,7 @@ pub fn save_camera_exposure_gain(
         "gain": json_gain(gain),
         "appliedExposure": applied_exposure,
         "appliedGain": applied_gain,
-        "pylonSettings": pylon_settings,
+        "pylonSettings": Value::Null,
         "warning": warning,
     }))
 }
@@ -1809,6 +1840,13 @@ fn remember_exposure_gain(
     let mut config = local_config::load_document(&root)?;
     write_exposure_gain(&mut config, index, exposure_absolute, gain, is_pylon)?;
     local_config::save_document(&root, &config)
+}
+
+fn remember_pylon_exposure_gain(exposure_us: f32, gain_db: f32) -> Result<(), String> {
+    remember_pylon(|settings| {
+        settings.insert("exposureTimeUs".to_string(), json!(exposure_us));
+        settings.insert("gainDb".to_string(), json!(gain_db));
+    })
 }
 
 /// A number in `byIndex` wins. Null, or no record, means leave autofocus.
@@ -3052,7 +3090,7 @@ mod tests {
         assert_eq!(gain["status"], "pass", "{gain}");
         assert_eq!(gain["applied"].as_i64().unwrap_or(-1), 0, "{gain}");
 
-        let focus = set_camera_focus(Some(index), 25).expect("focus command");
+        let focus = set_camera_focus(Some(index), 25, None).expect("focus command");
         eprintln!("focus {focus}");
         assert_eq!(focus["status"], "pass", "{focus}");
         assert_eq!(focus["focus"], 25);

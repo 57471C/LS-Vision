@@ -365,6 +365,7 @@ fn mm_per_px(document: &Value, frame_width: u32) -> Option<f64> {
 
 /// Measure every catalogue match. Unrecognized boxes stay `None`.
 /// A missing scale, or a missing OpenCV DLL, leaves every box unset.
+#[cfg(test)]
 pub(crate) fn measure_boxes(
     document: Option<&Value>,
     rgb: &[u8],
@@ -375,7 +376,7 @@ pub(crate) fn measure_boxes(
     measure_report(document, rgb, width, height, boxes).0
 }
 
-/// Same measurement as [`measure_boxes`], plus the lines the operator console shows.
+/// Measure every catalogue match, plus the lines the operator console shows.
 /// Metrology that is off, or a frame with no catalogue match, stays silent.
 pub(crate) fn measure_report(
     document: Option<&Value>,

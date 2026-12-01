@@ -777,6 +777,40 @@ pub fn preview_catalogue_crop(
     })
 }
 
+fn suggestion_limit(limit: Option<usize>) -> usize {
+    limit.unwrap_or(5).clamp(1, 20)
+}
+
+/// Top closest catalogue ICs for one box on the held preview frame.
+/// Returns an empty list when the catalogue is empty or DINOv2 cannot embed the crop.
+#[tauri::command]
+pub async fn suggest_catalogue_crop(
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    limit: Option<usize>,
+) -> Result<Vec<crate::catalog::DinoHit>, String> {
+    let count = suggestion_limit(limit);
+    let entries = crate::catalog::snapshot();
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let (rgb, width, height) = held_crop(x1, y1, x2, y2)?;
+        let query = match crate::inference::dino::embed_rgb(&rgb, width, height) {
+            Ok(query) => query,
+            Err(err) => {
+                eprintln!("warning: catalogue crop suggestions skipped: {err}");
+                return Ok(Vec::new());
+            }
+        };
+        Ok(crate::catalog::top_hits(entries.as_ref(), &query, count))
+    })
+    .await
+    .map_err(|_| "Could not rank catalogue suggestions.".to_string())?
+}
+
 /// Crop that box, stretch-embed it, and append the JPEG and vector under `ic`.
 /// The in-memory matcher reloads, so the next Detect in this session can use it.
 #[tauri::command]
@@ -4892,5 +4926,66 @@ mod tests {
         remove_part(&dir, "2BBMNM08").unwrap();
         assert!(read_tolerances(&dir).get("2BBMNM08").is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suggest_catalogue_crop_limit_and_ranking_behave_as_expected() {
+        assert_eq!(suggestion_limit(None), 5);
+        assert_eq!(suggestion_limit(Some(0)), 1);
+        assert_eq!(suggestion_limit(Some(50)), 20);
+
+        let empty: Vec<crate::catalog::CatalogEntry> = Vec::new();
+        assert!(crate::catalog::top_hits(&empty, &[1.0, 0.0], 5).is_empty());
+
+        let entries = vec![
+            crate::catalog::CatalogEntry {
+                ic: "IC-LOW".to_string(),
+                description: "Sixth".to_string(),
+                part_type: "bolt".to_string(),
+                size: String::new(),
+                embedding: vec![0.1, 0.99498744],
+            },
+            crate::catalog::CatalogEntry {
+                ic: "IC-1".to_string(),
+                description: "Best part".to_string(),
+                part_type: "bolt".to_string(),
+                size: String::new(),
+                embedding: vec![0.99, 0.14106736],
+            },
+            crate::catalog::CatalogEntry {
+                ic: "IC-2".to_string(),
+                description: "Second part".to_string(),
+                part_type: "nut".to_string(),
+                size: String::new(),
+                embedding: vec![0.9, 0.4358899],
+            },
+            crate::catalog::CatalogEntry {
+                ic: "IC-3".to_string(),
+                description: "Third part".to_string(),
+                part_type: "washer".to_string(),
+                size: String::new(),
+                embedding: vec![0.8, 0.6],
+            },
+            crate::catalog::CatalogEntry {
+                ic: "IC-4".to_string(),
+                description: "Fourth part".to_string(),
+                part_type: "clip".to_string(),
+                size: String::new(),
+                embedding: vec![0.7, 0.71414284],
+            },
+            crate::catalog::CatalogEntry {
+                ic: "IC-5".to_string(),
+                description: "Fifth part".to_string(),
+                part_type: "screw".to_string(),
+                size: String::new(),
+                embedding: vec![0.6, 0.8],
+            },
+        ];
+        let hits = crate::catalog::top_hits(&entries, &[1.0, 0.0], suggestion_limit(None));
+        assert_eq!(hits.len(), 5);
+        assert_eq!(hits[0].ic, "IC-1");
+        assert_eq!(hits[0].description.as_deref(), Some("Best part"));
+        assert_eq!(hits[4].ic, "IC-5");
+        assert!(hits.windows(2).all(|pair| pair[0].score >= pair[1].score));
     }
 }

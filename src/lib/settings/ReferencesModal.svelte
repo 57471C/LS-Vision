@@ -9,12 +9,14 @@ import {
 	filterParts,
 	primaryOrder,
 	readCatalogueList,
-	refsLabel,
 	referencesMessage,
+	refsLabel,
 	reorderIndexes,
 } from "./references-view";
 
 export let epoch = 0;
+export let verifyPassword: (value: string) => boolean = (value) =>
+	value === "admin";
 
 const dispatch = createEventDispatcher<{ close: void }>();
 
@@ -45,6 +47,9 @@ let seenEpoch = epoch;
 let closeButton: HTMLButtonElement | null = null;
 let filterInput: HTMLInputElement | null = null;
 let confirmCancel: HTMLButtonElement | null = null;
+let confirmPasswordInput: HTMLInputElement | null = null;
+let confirmPassword = "";
+let confirmError = "";
 let reassignInput: HTMLInputElement | null = null;
 
 $: shown = filterParts(parts, filterText);
@@ -145,7 +150,7 @@ function onKey(event: KeyboardEvent) {
 	if (event.key !== "Escape") return;
 	if (confirming) {
 		event.preventDefault();
-		confirming = null;
+		closeConfirm();
 		return;
 	}
 	if (reassignItems) {
@@ -252,14 +257,26 @@ function groupItems(items: Selection[]): Map<string, number[]> {
 	return groups;
 }
 
+function closeConfirm() {
+	confirming = null;
+	confirmPassword = "";
+	confirmError = "";
+}
+
 async function focusConfirm() {
 	await tick();
-	confirmCancel?.focus();
+	if (confirming?.kind === "part") {
+		confirmPasswordInput?.focus();
+	} else {
+		confirmCancel?.focus();
+	}
 }
 
 function askDeletePart(ic: string) {
 	if (busy) return;
 	menu = null;
+	confirmPassword = "";
+	confirmError = "";
 	confirming = { kind: "part", ic };
 	void focusConfirm();
 }
@@ -267,6 +284,8 @@ function askDeletePart(ic: string) {
 function askDeleteImages(items: Selection[]) {
 	if (busy || items.length === 0) return;
 	menu = null;
+	confirmPassword = "";
+	confirmError = "";
 	confirming = { kind: "images", items };
 	void focusConfirm();
 }
@@ -281,8 +300,21 @@ function askReassign(items: Selection[]) {
 
 async function confirmDelete() {
 	if (!confirming || busy) return;
+	if (confirming.kind === "part") {
+		if (!confirmPassword) {
+			confirmError = "Enter the admin password.";
+			confirmPasswordInput?.focus();
+			return;
+		}
+		if (!verifyPassword(confirmPassword)) {
+			confirmError = "Wrong password";
+			confirmPasswordInput?.select();
+			confirmPasswordInput?.focus();
+			return;
+		}
+	}
 	const pending = confirming;
-	confirming = null;
+	closeConfirm();
 	busy = true;
 	notice = "";
 	try {
@@ -726,7 +758,7 @@ function menuCanPrimary(): boolean {
 	<div
 		class="fixed inset-0 z-[70] flex items-center justify-center bg-black/70 p-4"
 		on:click={() => {
-			if (!busy) confirming = null;
+			if (!busy) closeConfirm();
 		}}
 	>
 		<div
@@ -740,12 +772,35 @@ function menuCanPrimary(): boolean {
 				Delete
 			</h2>
 			<p class="mt-3 text-sm text-neutral-200">{confirmText()}</p>
+			{#if confirming.kind === "part"}
+				<label class="mt-3 flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
+					Admin password
+					<input
+						type="password"
+						autocomplete="off"
+						class="border border-neutral-600 bg-neutral-950 px-3 py-2 text-base font-medium normal-case tracking-normal text-neutral-100"
+						bind:this={confirmPasswordInput}
+						bind:value={confirmPassword}
+						disabled={busy}
+						on:input={() => (confirmError = "")}
+						on:keydown={(event) => {
+							if (event.key === "Enter") {
+								event.preventDefault();
+								void confirmDelete();
+							}
+						}}
+					/>
+				</label>
+				{#if confirmError}
+					<p class="mt-2 text-sm font-semibold text-red-400">{confirmError}</p>
+				{/if}
+			{/if}
 			<div class="mt-4 flex justify-end gap-2">
 				<button
 					type="button"
 					bind:this={confirmCancel}
 					class="inline-flex min-h-11 items-center border border-neutral-600 bg-neutral-800 px-4 text-sm font-semibold text-neutral-100"
-					on:click={() => (confirming = null)}
+					on:click={closeConfirm}
 					disabled={busy}
 				>
 					Cancel
