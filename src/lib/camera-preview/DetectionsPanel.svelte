@@ -35,11 +35,13 @@ import { dinoDisagrees, dinoMatchChoice } from "$lib/dino-feedback";
 
 export let detectMarks: PreviewDetectionMark[] = [];
 export let admin = false;
+export let selectedIndex: number | null = null;
 export let assignBusyIndex: number | null = null;
 export let assignNotes: Record<number, AssignRowNote> = {};
 
 export let selectedMatch: (mark: PreviewDetectionMark) => DinoMatch | undefined;
 export let selectedIc: (mark: PreviewDetectionMark) => string;
+export let onSelectMark: (index: number, toggle?: boolean) => void;
 export let onChooseMatch: (index: number, event: Event) => void;
 export let onAssignAs: (mark: PreviewDetectionMark, ic: string) => void;
 export let onOpenCatalogueCapture: (mark: PreviewDetectionMark) => void;
@@ -62,15 +64,29 @@ export let onClearDetect: () => void;
 				{@const typeOff = dinoDisagrees(mark.classIc, picked ? [picked] : mark.dinoMatches)}
 				{@const rowBusy = assignBusyIndex === mark.index}
 				{@const rowNote = assignNotes[mark.index]}
-				<li>
-					<p
-						class="px-1 text-base font-semibold"
+				{@const isSelected = selectedIndex === mark.index}
+				<li
+					class="border px-2 py-1.5 {isSelected
+						? 'border-white bg-neutral-800/80'
+						: 'border-transparent'}"
+					data-selected={isSelected ? "true" : "false"}
+				>
+					<button
+						type="button"
+						class="flex w-full items-center gap-2 text-left text-base font-semibold"
 						class:text-blue-300={typeOff}
 						class:text-neutral-100={!typeOff}
+						aria-pressed={isSelected}
+						on:click={() => onSelectMark(mark.index, true)}
 					>
-						{mark.ic}
+						<span
+							class="h-2.5 w-2.5 shrink-0 rounded-full"
+							style:background={mark.color}
+							aria-hidden="true"
+						></span>
+						<span class="truncate">{mark.ic}</span>
 						<span class="text-sm font-normal text-neutral-400">{mark.confidence.toFixed(2)}</span>
-					</p>
+					</button>
 					{#if mark.dinoMatches.length > 0}
 						<div class="mt-1 flex items-center gap-2">
 							<label class="min-w-0 flex-1" for={"dino-match-" + mark.index}>
@@ -79,6 +95,7 @@ export let onClearDetect: () => void;
 									id={"dino-match-" + mark.index}
 									class="w-full border border-neutral-600 bg-neutral-950 px-2 py-1.5 text-sm text-neutral-100"
 									value={selectedIc(mark)}
+									on:focus={() => onSelectMark(mark.index, false)}
 									on:change={(event) => onChooseMatch(mark.index, event)}
 								>
 									{#each mark.dinoMatches as hit (hit.ic)}

@@ -119,8 +119,11 @@ let fitH = 0;
 let frameW = 0;
 let frameH = 0;
 let spaceDown = false;
+let ctrlDown = false;
 let panning = false;
 let panOrigin = { x: 0, y: 0, panX: 0, panY: 0 };
+
+$: panModifier = spaceDown || ctrlDown;
 
 let snapshotOpen = false;
 let snapshotBusy = false;
@@ -186,7 +189,8 @@ let captureNote = "";
 let captureSuggestions: DinoMatch[] = [];
 let captureSuggestionsBusy = false;
 let captureGen = 0;
-let cataloguePress: DetectMark | null = null;
+let selectedMarkIndex: number | null = null;
+let boxPress: DetectMark | null = null;
 let chosenIc: Record<string, string> = {};
 let assignBusyIndex: number | null = null;
 let assignNotes: Record<number, AssignRowNote> = {};
@@ -224,6 +228,7 @@ let aimFrame = 0;
 let frameEl: HTMLDivElement | undefined;
 let pressMark: DetectMark | null = null;
 let fullRes = false;
+let fullResPinned = false;
 let scaleAutoFullRes = false;
 let barEl: HTMLDivElement | undefined;
 let barVisible = false;
@@ -312,7 +317,13 @@ function clampAxis(
 	scaled: number,
 	view: number,
 ): number {
-	if (scaled <= view) return 0;
+	if (scaled <= view) {
+		const min = -fit;
+		const max = view - scaled - fit;
+		if (pan < min) return min;
+		if (pan > max) return max;
+		return pan;
+	}
 	const min = view - scaled - fit;
 	const max = -fit;
 	if (pan < min) return min;
@@ -323,6 +334,12 @@ function clampAxis(
 function clampPan() {
 	const view = viewportEl;
 	if (!view || fitW <= 0 || fitH <= 0) return;
+	if (zoom <= MIN_ZOOM + 0.0001) {
+		panX = 0;
+		panY = 0;
+		scheduleAim();
+		return;
+	}
 	panX = clampAxis(panX, fitLeft, fitW * zoom, view.clientWidth);
 	panY = clampAxis(panY, fitTop, fitH * zoom, view.clientHeight);
 	scheduleAim();
@@ -333,6 +350,7 @@ function resetView() {
 	panX = 0;
 	panY = 0;
 	spaceDown = false;
+	ctrlDown = false;
 	panning = false;
 }
 
@@ -557,7 +575,16 @@ async function importCameraSettings(cameraIndex: number) {
 	if (!confidencePinned) {
 		detectConfidence = nextConfidence;
 	}
+	const typeChanged = nextType !== cameraType;
 	cameraType = nextType;
+	if (typeChanged) fullResPinned = false;
+	if (!fullResPinned) {
+		const defaultFullRes = nextType === "pylon";
+		if (fullRes !== defaultFullRes) {
+			if (generation === 0) fullRes = defaultFullRes;
+			else setFullRes(defaultFullRes, false);
+		}
+	}
 	pylonPixelFormat = nextPylon.pixelFormat;
 	controlNotice = "";
 	controlSaved = "";
@@ -829,11 +856,15 @@ function typingTarget(event: KeyboardEvent): boolean {
 
 function releaseSpace() {
 	spaceDown = false;
+	ctrlDown = false;
 	panning = false;
 }
 
 function onKeyDown(event: KeyboardEvent) {
 	if (referencesOpen) return;
+	if (event.key === "Control") {
+		ctrlDown = true;
+	}
 	if (event.code === "Space") {
 		if (snapshotOpen || typingTarget(event)) return;
 		event.preventDefault();
@@ -915,7 +946,8 @@ function textTarget(event: KeyboardEvent): boolean {
 }
 
 function onKeyUp(event: KeyboardEvent) {
-	if (event.code === "Space") releaseSpace();
+	if (event.code === "Space") spaceDown = false;
+	if (event.key === "Control") ctrlDown = false;
 }
 
 function marqueeField(event: KeyboardEvent): boolean {
@@ -1047,7 +1079,10 @@ function onBarPointerDown() {
 }
 
 function setFullRes(next: boolean, manual = true) {
-	if (manual) scaleAutoFullRes = false;
+	if (manual) {
+		scaleAutoFullRes = false;
+		fullResPinned = true;
+	}
 	if (next === fullRes) return;
 	fullRes = next;
 	paintStamps.length = 0;
@@ -1099,7 +1134,7 @@ function cancelDraft() {
 	drawing = false;
 	marqueeDraft = null;
 	pressMark = null;
-	cataloguePress = null;
+	boxPress = null;
 }
 
 function closeCatalogue() {
@@ -1111,7 +1146,7 @@ function closeCatalogue() {
 	captureNote = "";
 	captureSuggestions = [];
 	captureSuggestionsBusy = false;
-	cataloguePress = null;
+	boxPress = null;
 }
 
 function forgetMarquee(mode: "vector" | "frame" | "view") {
@@ -1121,7 +1156,7 @@ function forgetMarquee(mode: "vector" | "frame" | "view") {
 	marqueeDraft = null;
 	drawing = false;
 	pressMark = null;
-	cataloguePress = null;
+	boxPress = null;
 	marqueeReady = false;
 	marqueeBusy = false;
 	marqueeNote = "";
@@ -1133,20 +1168,29 @@ function forgetMarquee(mode: "vector" | "frame" | "view") {
 	});
 }
 
+function selectMark(markIndex: number, toggle = true) {
+	selectedMarkIndex =
+		toggle && selectedMarkIndex === markIndex ? null : markIndex;
+}
+
 function onPointerDown(event: PointerEvent) {
 	if (snapshotOpen || captureMark || event.button !== 0) return;
-	if (spaceDown && zoom > 1) {
+	if ((spaceDown || ctrlDown || event.ctrlKey) && zoom > 1) {
+		event.preventDefault();
 		panning = true;
 		panOrigin = { x: event.clientX, y: event.clientY, panX, panY };
 		viewportEl?.setPointerCapture(event.pointerId);
 		return;
 	}
-	if (!marqueeHit && catalogueHit && eventOnFrame(event)) {
+	if (!marqueeHit && detectHit && eventOnFrame(event)) {
 		const point = previewPoint(event);
 		const mark = point ? topMarkAt(detectMarks, point.x, point.y) : null;
-		if (!mark?.catalogueMiss) return;
+		if (!mark) {
+			selectedMarkIndex = null;
+			return;
+		}
 		event.preventDefault();
-		cataloguePress = mark;
+		boxPress = mark;
 		viewportEl?.setPointerCapture(event.pointerId);
 		return;
 	}
@@ -1180,10 +1224,15 @@ function onPointerUp(event: PointerEvent) {
 		panning = false;
 		return;
 	}
-	if (cataloguePress && !drawing) {
-		const mark = cataloguePress;
-		cataloguePress = null;
-		void openCatalogueCapture(mark);
+	if (boxPress && !drawing) {
+		const mark = boxPress;
+		boxPress = null;
+		if (mark.catalogueMiss) {
+			selectedMarkIndex = mark.index;
+			void openCatalogueCapture(mark);
+		} else {
+			selectMark(mark.index, true);
+		}
 		return;
 	}
 	if (!drawing) return;
@@ -1199,18 +1248,27 @@ function onPointerUp(event: PointerEvent) {
 		pressed,
 		MIN_MARQUEE,
 	);
-	if (pressed?.catalogueMiss && gesture.type !== "marquee") {
+	if (gesture.type === "marquee" && draft) {
+		void commitMarquee(draft);
+		return;
+	}
+	if (pressed?.catalogueMiss) {
+		selectedMarkIndex = pressed.index;
 		void openCatalogueCapture(pressed);
 		return;
 	}
-	if (gesture.type === "marquee" && draft) void commitMarquee(draft);
+	if (pressed) {
+		selectMark(pressed.index, true);
+		return;
+	}
+	selectedMarkIndex = null;
 }
 
 function onPointerCancel() {
 	drawing = false;
 	marqueeDraft = null;
 	pressMark = null;
-	cataloguePress = null;
+	boxPress = null;
 	panning = false;
 }
 
@@ -1262,6 +1320,7 @@ function useIndex(next: number) {
 		clearTimeout(focusTimer);
 		focusTimer = null;
 	}
+	fullResPinned = false;
 	resetView();
 	void retitle(next);
 	void importCameraSettings(next);
@@ -1463,6 +1522,7 @@ $: lineActive =
 	!snapshotOpen &&
 	!referencesOpen &&
 	!spaceDown &&
+	!(ctrlDown && zoom > 1) &&
 	!panning;
 $: overlayW = detectImage && detectW > 0 ? detectW : frameW;
 $: overlayH = detectImage && detectH > 0 ? detectH : frameH;
@@ -1473,16 +1533,18 @@ $: marqueeHit =
 	!!detectImage &&
 	!lineActive &&
 	!spaceDown &&
+	!(ctrlDown && zoom > 1) &&
 	!panning &&
 	!snapshotOpen &&
 	!referencesOpen &&
 	!scaleModal &&
 	!captureMark;
-$: catalogueHit =
+$: detectHit =
 	!!detectImage &&
-	detectMarks.some((mark) => mark.catalogueMiss) &&
+	detectMarks.length > 0 &&
 	!lineActive &&
 	!spaceDown &&
+	!(ctrlDown && zoom > 1) &&
 	!panning &&
 	!snapshotOpen &&
 	!referencesOpen &&
@@ -1622,6 +1684,7 @@ function clearDetect() {
 	sourceH = 0;
 	detectMarks = [];
 	detectNote = "";
+	selectedMarkIndex = null;
 	chosenIc = {};
 	assignGen += 1;
 	assignBusyIndex = null;
@@ -1661,6 +1724,7 @@ async function runDetect() {
 	const camera = index;
 	detectBusy = true;
 	detectNote = "";
+	selectedMarkIndex = null;
 	chosenIc = {};
 	assignGen += 1;
 	assignBusyIndex = null;
@@ -1807,6 +1871,7 @@ async function loadCatalogueSuggestions(mark: DetectMark, gen: number) {
 
 async function openCatalogueCapture(mark: DetectMark) {
 	if (!mark.catalogueMiss) return;
+	selectedMarkIndex = mark.index;
 	const gen = ++captureGen;
 	captureMark = mark;
 	captureIc = "";
@@ -1876,22 +1941,24 @@ function selectedMatch(mark: DetectMark): DinoMatch | undefined {
 	return mark.dinoMatches.find((hit) => hit.ic === ic);
 }
 
-function chooseMatch(index: number, event: Event) {
+function chooseMatch(markIndex: number, event: Event) {
 	const value =
 		event.currentTarget instanceof HTMLSelectElement
 			? event.currentTarget.value
 			: "";
 	if (!value) return;
-	chosenIc = { ...chosenIc, [String(index)]: value };
-	if (index in assignNotes) {
+	selectedMarkIndex = markIndex;
+	chosenIc = { ...chosenIc, [String(markIndex)]: value };
+	if (markIndex in assignNotes) {
 		const next = { ...assignNotes };
-		delete next[index];
+		delete next[markIndex];
 		assignNotes = next;
 	}
 }
 
 async function assignAs(mark: DetectMark, ic: string) {
 	if (assignBusyIndex !== null || ic.trim().length === 0) return;
+	selectedMarkIndex = mark.index;
 	const gen = ++assignGen;
 	assignBusyIndex = mark.index;
 	if (mark.index in assignNotes) {
@@ -2240,7 +2307,7 @@ onDestroy(() => {
 		</div>
 	</header>
 	<p class="shrink-0 border-b border-neutral-800 px-4 py-1 text-[11px] text-neutral-500">
-		Exposure, gain, and focus · Ctrl+wheel zoom · Space+drag pan · Enter snapshot · \ detect
+		Exposure, gain, and focus · Ctrl+wheel zoom · Ctrl/Space+drag pan · Enter snapshot · \ detect
 	</p>
 	{#if scaleMode}
 		<p class="shrink-0 px-4 py-1 text-xs text-amber-200">Draw a straight line of a known length.</p>
@@ -2256,8 +2323,8 @@ onDestroy(() => {
 		bind:this={viewportEl}
 		class="relative min-h-0 flex-1 select-none overflow-hidden bg-black"
 		class:cursor-crosshair={marqueeHit}
-		class:cursor-pointer={catalogueHit && !marqueeHit}
-		class:cursor-grab={spaceDown && zoom > 1 && !panning}
+		class:cursor-pointer={detectHit && !marqueeHit}
+		class:cursor-grab={panModifier && zoom > 1 && !panning}
 		class:cursor-grabbing={panning}
 		on:pointerdown={onPointerDown}
 		on:pointermove={onPointerMove}
@@ -2299,9 +2366,9 @@ onDestroy(() => {
 			<div
 				bind:this={frameEl}
 				class="absolute z-[2] touch-none"
-				class:pointer-events-none={!marqueeHit && !catalogueHit}
+				class:pointer-events-none={!marqueeHit && !detectHit}
 				class:cursor-crosshair={marqueeHit}
-				class:cursor-pointer={catalogueHit && !marqueeHit}
+				class:cursor-pointer={detectHit && !marqueeHit}
 				style:left="{fitLeft}px"
 				style:top="{fitTop}px"
 				style:width="{fitW}px"
@@ -2310,7 +2377,7 @@ onDestroy(() => {
 				style:transform-origin="0 0"
 				data-preview-frame
 				data-marquee-hit={marqueeHit ? "true" : "false"}
-				data-catalogue-hit={catalogueHit ? "true" : "false"}
+				data-catalogue-hit={detectHit ? "true" : "false"}
 			>
 				{#if overlayW > 0 && overlayH > 0 && (shownMarquee || (crosshairs && aim))}
 					<svg
@@ -2385,6 +2452,19 @@ onDestroy(() => {
 			>
 				{#each detectMarks as mark, markIndex (`${markIndex}:${mark.ic}`)}
 					{@const dims = dimensionMarks(mark)}
+					{#if selectedMarkIndex === mark.index}
+						<rect
+							x={mark.x}
+							y={mark.y}
+							width={mark.w}
+							height={mark.h}
+							fill="rgba(255, 255, 255, 0.12)"
+							stroke="#ffffff"
+							stroke-width="5"
+							vector-effect="non-scaling-stroke"
+							pointer-events="none"
+						/>
+					{/if}
 					<rect
 						x={mark.x}
 						y={mark.y}
@@ -2398,6 +2478,7 @@ onDestroy(() => {
 						pointer-events="none"
 						data-detection={mark.ic}
 						data-catalogue-miss={mark.catalogueMiss ? "true" : "false"}
+						data-selected={selectedMarkIndex === mark.index ? "true" : "false"}
 					/>
 					<DimensionMarks marks={dims} />
 					<text
@@ -2436,10 +2517,12 @@ onDestroy(() => {
 			<DetectionsPanel
 				{detectMarks}
 				{admin}
+				selectedIndex={selectedMarkIndex}
 				{assignBusyIndex}
 				{assignNotes}
 				{selectedMatch}
 				{selectedIc}
+				onSelectMark={selectMark}
 				onChooseMatch={chooseMatch}
 				onAssignAs={(mark, ic) => void assignAs(mark, ic)}
 				onOpenCatalogueCapture={openCatalogueCapture}
