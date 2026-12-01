@@ -4,6 +4,13 @@
 import { formatPxMm } from "../src/lib/measure.ts";
 import { clampPanelPosition } from "../src/lib/panel-drag.ts";
 import {
+	defaultPreviewLayers,
+	layerSquareClass,
+	readPreviewLayers,
+	serializePreviewLayers,
+	togglePreviewLayer,
+} from "../src/lib/preview-layers.ts";
+import {
 	type MarqueeMark,
 	marqueeGesture,
 	topMarkAt,
@@ -129,6 +136,45 @@ const oversizedPanelPos = clampPanelPosition(40, 30, 1200, 900, 1000, 700);
 check(
 	"oversized panel clamps to origin",
 	oversizedPanelPos.left === 0 && oversizedPanelPos.top === 0,
+);
+
+const initialLayers = defaultPreviewLayers();
+check(
+	"preview layers start with yolo and metrology on and sam reserved off",
+	initialLayers.yolo && initialLayers.metrology && !initialLayers.sam,
+);
+
+const toggledYolo = togglePreviewLayer(initialLayers, 1);
+const toggledBoth = togglePreviewLayer(toggledYolo, 2);
+const toggledSam = togglePreviewLayer(toggledBoth, 3);
+check(
+	"layer keys 1 and 2 toggle yolo and metrology while 3 is reserved",
+	!toggledYolo.yolo &&
+		toggledYolo.metrology &&
+		!toggledBoth.yolo &&
+		!toggledBoth.metrology &&
+		toggledSam === toggledBoth,
+);
+
+const roundTrippedLayers = readPreviewLayers(
+	serializePreviewLayers(toggledYolo),
+);
+const fallbackLayers = readPreviewLayers("{not-json");
+check(
+	"preview layers serialize, restore, and fall back on invalid json",
+	!roundTrippedLayers.yolo &&
+		roundTrippedLayers.metrology &&
+		!roundTrippedLayers.sam &&
+		fallbackLayers.yolo &&
+		fallbackLayers.metrology &&
+		!fallbackLayers.sam,
+);
+
+check(
+	"layer squares style enabled green, disabled red, and reserved grey",
+	layerSquareClass(true, true).includes("bg-green-500") &&
+		layerSquareClass(false, true).includes("bg-red-600") &&
+		layerSquareClass(true, false).includes("bg-neutral-800"),
 );
 
 if (failed > 0) {

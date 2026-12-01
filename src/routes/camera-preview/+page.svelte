@@ -57,6 +57,15 @@ import {
 	multiSlot,
 	type PreviewBox,
 } from "$lib/preview-detect";
+import {
+	defaultPreviewLayers,
+	layerSquareClass,
+	PREVIEW_LAYERS_KEY,
+	type PreviewLayers,
+	readPreviewLayers,
+	serializePreviewLayers,
+	togglePreviewLayer,
+} from "$lib/preview-layers";
 import { marqueeGesture, topMarkAt } from "$lib/preview-marquee";
 import {
 	formatStillStatus,
@@ -100,6 +109,7 @@ type TrainingSave = {
 };
 
 let index = 0;
+let cameraChoices: number[] = [0];
 let displayFps = 15;
 let message = "";
 let failed = false;
@@ -246,6 +256,18 @@ let loadedW = 0;
 let loadedH = 0;
 let imageError = "";
 let imageLoadId = 0;
+let layers: PreviewLayers = defaultPreviewLayers();
+
+function toggleLayer(slot: number) {
+	const next = togglePreviewLayer(layers, slot);
+	if (next === layers) return;
+	layers = next;
+	try {
+		sessionStorage.setItem(PREVIEW_LAYERS_KEY, serializePreviewLayers(next));
+	} catch {
+		// Session storage may be unavailable. Keep the in-memory layer state.
+	}
+}
 
 $: shownMarquee = marqueeDraft ?? marquee;
 
@@ -944,6 +966,21 @@ function onKeyDown(event: KeyboardEvent) {
 		clearDetect();
 		return;
 	}
+	if (
+		!snapshotOpen &&
+		!scaleModal &&
+		!captureMark &&
+		!event.repeat &&
+		!event.ctrlKey &&
+		!event.metaKey &&
+		!event.altKey &&
+		!typingTarget(event) &&
+		(event.key === "1" || event.key === "2" || event.key === "3")
+	) {
+		event.preventDefault();
+		toggleLayer(Number(event.key));
+		return;
+	}
 	// The shortcut belongs to this window. A focused text field keeps the key.
 	if (event.key === "\\" && !snapshotOpen && !textTarget(event)) {
 		event.preventDefault();
@@ -1316,9 +1353,37 @@ async function drawFrame(url: string): Promise<boolean> {
 	}
 }
 
+function ensureCameraChoice(cam: number) {
+	if (cameraChoices.includes(cam)) return;
+	cameraChoices = [...cameraChoices, cam].sort((left, right) => left - right);
+}
+
+async function loadCameraChoices() {
+	try {
+		const listed = await invoke<unknown>("list_cameras");
+		if (closed) return;
+		const found = Array.isArray(listed)
+			? listed
+					.map((item) => readIndex(item))
+					.filter((item): item is number => item !== null)
+			: [];
+		if (!found.includes(index)) found.push(index);
+		found.sort((left, right) => left - right);
+		cameraChoices = [...new Set(found)];
+	} catch {
+		if (!closed) ensureCameraChoice(index);
+	}
+}
+
+function onCameraSelect(event: Event) {
+	const next = readIndex((event.currentTarget as HTMLSelectElement).value);
+	if (next !== null) useIndex(next);
+}
+
 function useIndex(next: number) {
 	if (next === index) return;
 	index = next;
+	ensureCameraChoice(next);
 	imageLoadId += 1;
 	loadedImage = "";
 	loadedName = "";
@@ -1674,6 +1739,7 @@ $: marqueeHit =
 	!captureMark;
 $: detectHit =
 	!!detectImage &&
+	layers.yolo &&
 	detectMarks.length > 0 &&
 	!lineActive &&
 	!spaceDown &&
@@ -2321,8 +2387,15 @@ onMount(() => {
 	const params = new URLSearchParams(window.location.search);
 	const initial = readIndex(params.get("index"));
 	if (initial !== null) index = initial;
+	cameraChoices = [index];
+	try {
+		layers = readPreviewLayers(sessionStorage.getItem(PREVIEW_LAYERS_KEY));
+	} catch {
+		layers = defaultPreviewLayers();
+	}
 	applyAdmin(readAdmin(params));
 	void retitle(index);
+	void loadCameraChoices();
 	const channel = new BroadcastChannel(PREVIEW_CHANNEL);
 	channel.onmessage = (event) => {
 		if (event.data && typeof event.data.admin === "boolean") {
@@ -2392,9 +2465,22 @@ onDestroy(() => {
 />
 
 <div bind:this={pageEl} class="relative flex h-dvh flex-col overflow-hidden bg-neutral-950 text-neutral-100">
-	<header class="flex shrink-0 items-center justify-between gap-3 border-b border-neutral-800 bg-neutral-900 px-4 py-2">
+	<header class="flex shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-b border-neutral-800 bg-neutral-900 px-3 py-1.5">
 		<div class="flex min-w-0 items-center gap-2">
-			<h1 class="shrink-0 text-sm font-semibold tracking-tight">Camera {index}</h1>
+			<select
+				class="h-7 shrink-0 border border-neutral-600 bg-neutral-950 px-2 font-mono text-xs font-semibold text-neutral-100 disabled:opacity-50"
+				aria-label="Camera"
+				value={index}
+				disabled={snapshotOpen || detectBusy}
+				on:change={onCameraSelect}
+			>
+				{#each cameraChoices as cam (cam)}
+					<option value={cam}>Camera {cam}</option>
+				{/each}
+			</select>
+			{#if scaleText}
+				<span class="truncate font-mono text-xs text-neutral-200" title={scaleText}>{scaleText}</span>
+			{/if}
 			{#if admin}
 				<button
 					type="button"
@@ -2412,11 +2498,8 @@ onDestroy(() => {
 					{scaleMode ? "Cancel scale" : "Set scale"}
 				</button>
 			{/if}
-			{#if scaleText}
-				<span class="truncate font-mono text-xs text-neutral-200" title={scaleText}>{scaleText}</span>
-			{/if}
 		</div>
-		<div class="flex min-w-0 items-center gap-2">
+		<div class="flex flex-wrap items-center gap-1.5">
 			<input
 				bind:this={imageInputEl}
 				type="file"
@@ -2502,16 +2585,72 @@ onDestroy(() => {
 					</svg>
 				</button>
 			{/if}
-			{#if status}
-				<p class="min-w-0 truncate text-xs tabular-nums text-neutral-200">{status}</p>
-			{:else}
-				<p class="text-[11px] font-semibold uppercase tracking-widest text-neutral-500">Preview</p>
-			{/if}
+			<span class="h-4 w-px shrink-0 bg-neutral-700" aria-hidden="true"></span>
+			<div class="flex shrink-0 items-center gap-1" role="group" aria-label="Overlay layers">
+				<button
+					type="button"
+					class="inline-flex h-6 w-6 cursor-pointer items-center justify-center border text-[11px] font-semibold {layerSquareClass(layers.yolo, true)}"
+					aria-pressed={layers.yolo}
+					aria-label="YOLO boxes"
+					title="1: YOLO boxes"
+					data-layer-toggle="1"
+					on:click={() => toggleLayer(1)}
+				>
+					1
+				</button>
+				<button
+					type="button"
+					class="inline-flex h-6 w-6 cursor-pointer items-center justify-center border text-[11px] font-semibold {layerSquareClass(layers.metrology, true)}"
+					aria-pressed={layers.metrology}
+					aria-label="OpenCV metrology overlays"
+					title="2: OpenCV metrology overlays"
+					data-layer-toggle="2"
+					on:click={() => toggleLayer(2)}
+				>
+					2
+				</button>
+				<button
+					type="button"
+					class="inline-flex h-6 w-6 cursor-not-allowed items-center justify-center border text-[11px] font-semibold {layerSquareClass(false, false)}"
+					disabled
+					aria-label="SAM (reserved)"
+					title="3: SAM (reserved)"
+					data-layer-toggle="3"
+				>
+					3
+				</button>
+			</div>
+			<span class="h-4 w-px shrink-0 bg-neutral-700" aria-hidden="true"></span>
+			<label
+				class="flex shrink-0 items-center gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-300"
+				for="preview-confidence"
+				title="Model confidence cut-off"
+			>
+				Conf
+				<input
+					id="preview-confidence"
+					type="number"
+					class="h-7 w-14 border border-neutral-600 bg-neutral-950 px-1.5 font-mono text-xs font-medium normal-case tracking-normal text-neutral-100"
+					min="0.15"
+					max="0.95"
+					step="0.05"
+					value={detectConfidence}
+					aria-label="Confidence cut-off"
+					disabled={detectBusy || snapshotOpen}
+					on:change={onConfidenceChange}
+				/>
+			</label>
+			<button
+				type="button"
+				class="inline-flex h-7 shrink-0 items-center border border-blue-500 bg-blue-600 px-2.5 text-xs font-semibold text-white disabled:border-neutral-700 disabled:bg-neutral-800 disabled:text-neutral-500"
+				title={modelChecked && !modelReady ? "No model loaded." : "Detect"}
+				disabled={!modelReady || detectBusy || snapshotOpen}
+				on:click={runDetect}
+			>
+				{detectBusy ? "Detecting..." : "Detect"}
+			</button>
 		</div>
 	</header>
-	<p class="shrink-0 border-b border-neutral-800 px-4 py-1 text-[11px] text-neutral-500">
-		Exposure, gain, and focus · Ctrl+wheel zoom · Ctrl/Space+drag pan · Enter snapshot · \ detect
-	</p>
 	{#if scaleMode}
 		<p class="shrink-0 px-4 py-1 text-xs text-amber-200">Draw a straight line of a known length.</p>
 	{:else if measureOn}
@@ -2524,6 +2663,11 @@ onDestroy(() => {
 	{/if}
 	{#if imageError}
 		<p class="shrink-0 px-4 py-1 text-xs text-amber-200">{imageError}</p>
+	{/if}
+	{#if modelChecked && !modelReady}
+		<p class="shrink-0 px-4 py-1 text-xs text-amber-200">No model loaded.</p>
+	{:else if detectNote}
+		<p class="shrink-0 px-4 py-1 text-xs text-amber-200">{detectNote}</p>
 	{/if}
 	<div
 		bind:this={viewportEl}
@@ -2640,82 +2784,88 @@ onDestroy(() => {
 				style:transform="translate({panX}px, {panY}px) scale({zoom})"
 				style:transform-origin="0 0"
 			/>
-			<svg
-				class="pointer-events-none absolute"
-				style:left="{fitLeft}px"
-				style:top="{fitTop}px"
-				style:width="{fitW}px"
-				style:height="{fitH}px"
-				style:transform="translate({panX}px, {panY}px) scale({zoom})"
-				style:transform-origin="0 0"
-				viewBox="0 0 {detectW} {detectH}"
-				preserveAspectRatio="none"
-				aria-hidden="true"
-			>
-				{#each detectMarks as mark, markIndex (`${markIndex}:${mark.ic}`)}
-					{@const dims = dimensionMarks(mark)}
-					{#if selectedMarkIndex === mark.index}
-						<rect
-							x={mark.x}
-							y={mark.y}
-							width={mark.w}
-							height={mark.h}
-							fill="rgba(255, 255, 255, 0.12)"
-							stroke="#ffffff"
-							stroke-width="5"
-							vector-effect="non-scaling-stroke"
-							pointer-events="none"
-						/>
-					{/if}
-					<rect
-						x={mark.x}
-						y={mark.y}
-						width={mark.w}
-						height={mark.h}
-						fill="none"
-						stroke={mark.color}
-						stroke-width="2"
-						stroke-dasharray={mark.catalogueMiss ? "6 3" : "0"}
-						vector-effect="non-scaling-stroke"
-						pointer-events="none"
-						data-detection={mark.ic}
-						data-catalogue-miss={mark.catalogueMiss ? "true" : "false"}
-						data-selected={selectedMarkIndex === mark.index ? "true" : "false"}
-					/>
-					<DimensionMarks marks={dims} />
-					<text
-						x={mark.x}
-						y={mark.y + 16}
-						fill={mark.color}
-						font-size="16"
-						font-family="ui-monospace, monospace"
-						font-weight="600"
-						pointer-events="none"
-					>
-						{mark.ic}
-					</text>
-					{#if mark.metrologyNote}
-						<rect
-							x={mark.x}
-							y={mark.y + mark.h + 4}
-							width={Math.ceil(mark.metrologyNote.length * 9.6) + 12}
-							height="22"
-							fill="#dc2626"
-							data-metrology="DIMENSION_MISMATCH"
-						/>
-						<text
-							x={mark.x + 6}
-							y={mark.y + mark.h + 20}
-							fill="#ffffff"
-							font-size="16"
-							font-family="ui-monospace, monospace"
-							font-weight="600"
-						>
-							{mark.metrologyNote}
-						</text>
-					{/if}
-				{/each}
-			</svg>
+			{#if layers.yolo || layers.metrology}
+				<svg
+					class="pointer-events-none absolute"
+					style:left="{fitLeft}px"
+					style:top="{fitTop}px"
+					style:width="{fitW}px"
+					style:height="{fitH}px"
+					style:transform="translate({panX}px, {panY}px) scale({zoom})"
+					style:transform-origin="0 0"
+					viewBox="0 0 {detectW} {detectH}"
+					preserveAspectRatio="none"
+					aria-hidden="true"
+				>
+					{#each detectMarks as mark, markIndex (`${markIndex}:${mark.ic}`)}
+						{#if layers.yolo}
+							{#if selectedMarkIndex === mark.index}
+								<rect
+									x={mark.x}
+									y={mark.y}
+									width={mark.w}
+									height={mark.h}
+									fill="rgba(255, 255, 255, 0.12)"
+									stroke="#ffffff"
+									stroke-width="5"
+									vector-effect="non-scaling-stroke"
+									pointer-events="none"
+								/>
+							{/if}
+							<rect
+								x={mark.x}
+								y={mark.y}
+								width={mark.w}
+								height={mark.h}
+								fill="none"
+								stroke={mark.color}
+								stroke-width="2"
+								stroke-dasharray={mark.catalogueMiss ? "6 3" : "0"}
+								vector-effect="non-scaling-stroke"
+								pointer-events="none"
+								data-detection={mark.ic}
+								data-catalogue-miss={mark.catalogueMiss ? "true" : "false"}
+								data-selected={selectedMarkIndex === mark.index ? "true" : "false"}
+							/>
+							<text
+								x={mark.x}
+								y={mark.y + 16}
+								fill={mark.color}
+								font-size="16"
+								font-family="ui-monospace, monospace"
+								font-weight="600"
+								pointer-events="none"
+							>
+								{mark.ic}
+							</text>
+						{/if}
+						{#if layers.metrology}
+							{@const dims = dimensionMarks(mark)}
+							<DimensionMarks marks={dims} />
+							{#if mark.metrologyNote}
+								<rect
+									x={mark.x}
+									y={mark.y + mark.h + 4}
+									width={Math.ceil(mark.metrologyNote.length * 9.6) + 12}
+									height="22"
+									fill="#dc2626"
+									data-metrology="DIMENSION_MISMATCH"
+								/>
+								<text
+									x={mark.x + 6}
+									y={mark.y + mark.h + 20}
+									fill="#ffffff"
+									font-size="16"
+									font-family="ui-monospace, monospace"
+									font-weight="600"
+								>
+									{mark.metrologyNote}
+								</text>
+							{/if}
+						{/if}
+					{/each}
+				</svg>
+			{/if}
 			<DetectionsPanel
 				{detectMarks}
 				{admin}
@@ -2814,10 +2964,10 @@ onDestroy(() => {
 			bind:barEl
 			{barVisible}
 			{snapshotOpen}
+			{status}
 			{cameraType}
 			{exposureAbsolute}
 			{gain}
-			{detectConfidence}
 			{savingControls}
 			{controlNotice}
 			{controlSaved}
@@ -2825,10 +2975,6 @@ onDestroy(() => {
 			{focus}
 			{focusStatus}
 			{focusNotice}
-			{modelReady}
-			{modelChecked}
-			{detectBusy}
-			{detectNote}
 			onPointerDown={onBarPointerDown}
 			onFocusIn={onBarFocusIn}
 			onFocusOut={onBarFocusOut}
@@ -2837,11 +2983,9 @@ onDestroy(() => {
 			onGainInput={onGainInput}
 			onGainChange={onGainChange}
 			onSaveControls={saveControls}
-			onConfidenceChange={onConfidenceChange}
 			onFullResChange={setFullRes}
 			onFocusInput={onFocusInput}
 			onAutoFocus={onAutoFocus}
-			onDetect={runDetect}
 		/>
 	</div>
 	<PreviewModals
