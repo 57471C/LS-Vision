@@ -842,7 +842,7 @@ pub fn save_catalogue_crop(
     let jpeg = encode_rgb(&rgb, width, height)?;
     let vision = vision_directory()?;
     rewrite_catalogue_width(&vision, embedding.len())?;
-    let saved_ic = append_catalogue_crop(&vision, &ic, &jpeg, &embedding)?;
+    let saved = append_catalogue_crop(&vision, &ic, &jpeg, &embedding)?;
     if let Some(book) = load_book(&vision)? {
         *lock(&CATALOGUE) = book;
     }
@@ -850,9 +850,10 @@ pub fn save_catalogue_crop(
     let path = catalogue_path(&vision);
     Ok(CatalogueUpdate::done(
         lock(&CATALOGUE).parts.len(),
-        format!("Saved {saved_ic}."),
+        format!("Saved {}.", saved.ic),
         &path,
-    ))
+    )
+    .with_warnings(saved.warning.into_iter().collect()))
 }
 
 fn held_crop(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<(Vec<u8>, u32, u32), String> {
@@ -876,13 +877,21 @@ fn crop_box_arg(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<[i32; 4], String> 
     ])
 }
 
+#[derive(Debug)]
+struct AppendedCrop {
+    ic: String,
+    #[cfg_attr(not(test), allow(dead_code))]
+    count: usize,
+    warning: Option<String>,
+}
+
 /// Append one JPEG and its embedding. Other parts, and this part's text, stay.
 fn append_catalogue_crop(
     vision: &Path,
     ic: &str,
     jpeg: &[u8],
     embedding: &[f32],
-) -> Result<String, String> {
+) -> Result<AppendedCrop, String> {
     let ic = clean_ic(ic)?;
     if jpeg.len() < 3 || jpeg[0] != 0xff || jpeg[1] != 0xd8 {
         return Err("Could not save the crop.".to_string());
@@ -902,18 +911,12 @@ fn append_catalogue_crop(
     if book.parts.len() >= MAX_PARTS && book.parts.iter().all(|part| part.ic != ic) {
         return Err("The catalogue has too many parts.".to_string());
     }
-    if book
-        .parts
-        .iter()
-        .any(|part| part.ic == ic && part.crops.len() >= MAX_CROPS)
-    {
-        return Err(format!("Part {ic} has too many crops."));
-    }
     let folder = folder_for(book.parts.iter().find(|part| part.ic == ic), &ic);
     let relative = next_crop_source(&book, &folder)?;
-    if let Some(part) = book.parts.iter_mut().find(|part| part.ic == ic) {
+    let count = if let Some(part) = book.parts.iter_mut().find(|part| part.ic == ic) {
         part.crops.push(relative.clone());
         part.embeddings.push(embedding.to_vec());
+        part.crops.len()
     } else {
         book.parts.push(Part {
             ic: ic.clone(),
@@ -925,12 +928,19 @@ fn append_catalogue_crop(
             embeddings: vec![embedding.to_vec()],
             crop_limit: None,
         });
-    }
+        1
+    };
+    let warning = (count > MAX_CROPS).then(|| {
+        format!("Warning: {ic} now has {count} catalogue entries (recommended max {MAX_CROPS}).")
+    });
     stamp_extracted(&mut book, &active);
     let mut crops = HashMap::new();
     crops.insert(relative, jpeg.to_vec());
     persist_rows(vision, &book, &crops)?;
-    Ok(ic)
+    if let Some(message) = &warning {
+        eprintln!("DINOv2 catalogue {message}");
+    }
+    Ok(AppendedCrop { ic, count, warning })
 }
 
 fn folder_for(part: Option<&Part>, ic: &str) -> String {
@@ -3056,10 +3066,6 @@ fn part_from_meta(
     let invalid = || "Could not read the catalogue.".to_string();
     let ic = clean_ic(&part.ic).map_err(|_| invalid())?;
     let crop_limit = part.crop_limit.filter(|limit| *limit > MAX_CROPS);
-    let allowed = crop_limit.unwrap_or(MAX_CROPS);
-    if part.crops.len() > allowed {
-        return Err(invalid());
-    }
     let mut embeddings = Vec::with_capacity(part.crops.len());
     for crop in &part.crops {
         if !safe_crop_path(crop) {
@@ -3938,8 +3944,9 @@ mod tests {
         .unwrap();
         let jpeg = tiny_jpeg();
         let embedding = vec![3.0_f32, 4.0];
-        let ic = append_catalogue_crop(&dir, "FAST-1", &jpeg, &embedding).unwrap();
-        assert_eq!(ic, "FAST-1");
+        let saved = append_catalogue_crop(&dir, "FAST-1", &jpeg, &embedding).unwrap();
+        assert_eq!(saved.ic, "FAST-1");
+        assert!(saved.warning.is_none());
         let book = load_book(&dir).unwrap().unwrap();
         assert!(book.parts[0].crops[0].ends_with("crop-1.jpg"));
         assert_eq!(stored_jpeg(&dir, &book.parts[0].crops[0]).unwrap(), jpeg);
@@ -3958,7 +3965,8 @@ mod tests {
         );
 
         let again = append_catalogue_crop(&dir, "FAST-1", &jpeg, &embedding).unwrap();
-        assert_eq!(again, "FAST-1");
+        assert_eq!(again.ic, "FAST-1");
+        assert!(again.warning.is_none());
         let book = load_book(&dir).unwrap().unwrap();
         assert!(
             book.parts[0]
@@ -3986,7 +3994,8 @@ mod tests {
         assert!(matched.top.unwrap().score > 0.99);
 
         let fresh = append_catalogue_crop(&dir, "NEW-9", &jpeg, &embedding).unwrap();
-        assert_eq!(fresh, "NEW-9");
+        assert_eq!(fresh.ic, "NEW-9");
+        assert!(fresh.warning.is_none());
         let book = load_book(&dir).unwrap().unwrap();
         assert_eq!(book.parts.len(), 2);
         let fresh_crop = book
@@ -4172,18 +4181,42 @@ mod tests {
     }
 
     #[test]
-    fn a_full_part_rejects_another_crop() {
+    fn appending_past_recommended_crop_limit_succeeds_with_warning_and_updates_matcher() {
         let dir = temp_dir("full");
         let jpeg = tiny_jpeg();
         for _ in 0..MAX_CROPS {
-            append_catalogue_crop(&dir, "FAST-1", &jpeg, &[1.0, 0.0]).unwrap();
+            let saved = append_catalogue_crop(&dir, "FAST-1", &jpeg, &[1.0, 0.0]).unwrap();
+            assert!(saved.warning.is_none());
         }
-        let err = append_catalogue_crop(&dir, "FAST-1", &jpeg, &[1.0, 0.0]).unwrap_err();
-        assert!(err.contains("too many crops"));
-        assert_eq!(
-            load_book(&dir).unwrap().unwrap().parts[0].crops.len(),
-            MAX_CROPS
+        let distinct = vec![0.0_f32, 1.0];
+        let extra = append_catalogue_crop(&dir, "FAST-1", &jpeg, &distinct).unwrap();
+        assert_eq!(extra.ic, "FAST-1");
+        assert_eq!(extra.count, MAX_CROPS + 1);
+        let warning = extra.warning.expect("warning above recommended limit");
+        assert!(warning.contains("FAST-1"), "{warning}");
+        assert!(
+            warning.contains(&(MAX_CROPS + 1).to_string()),
+            "{warning}"
         );
+
+        let book = load_book(&dir).unwrap().unwrap();
+        assert_eq!(book.parts[0].crops.len(), MAX_CROPS + 1);
+        assert!(book.parts[0].crop_limit.is_none());
+
+        let db_rows =
+            crate::app_db::embeddings_for_model(&dir, &crate::dinov2::selected_model_id()).unwrap();
+        assert_eq!(db_rows.len(), MAX_CROPS + 1);
+        assert!(db_rows.iter().all(|row| row.ic == "FAST-1"));
+
+        let entries = entries_of(&book);
+        assert_eq!(entries.len(), MAX_CROPS + 1);
+        let matched = crate::catalog::score_query(&entries, &distinct);
+        assert_eq!(
+            matched.top.as_ref().map(|item| item.ic.as_str()),
+            Some("FAST-1")
+        );
+        assert!(matched.top.unwrap().score > 0.99);
+        assert!(!dir.join("dinov2-references.json").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
