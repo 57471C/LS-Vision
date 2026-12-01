@@ -119,16 +119,68 @@ pub(super) fn preview_size(width: u32, height: u32) -> (u32, u32) {
     (scaled_width, scaled_height)
 }
 
+pub(super) fn rotate_rgb_180(rgb: &mut [u8]) {
+    let pixels = rgb.len() / 3;
+    for index in 0..(pixels / 2) {
+        let a = index * 3;
+        let b = (pixels - 1 - index) * 3;
+        rgb.swap(a, b);
+        rgb.swap(a + 1, b + 1);
+        rgb.swap(a + 2, b + 2);
+    }
+}
+
+pub(super) fn rotate_nv12_180(bytes: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return Err("Could not encode the frame.".to_string());
+    }
+    let y_size = (width as usize).saturating_mul(height as usize);
+    let need = y_size.saturating_add(y_size / 2);
+    if y_size == 0 || bytes.len() < need {
+        return Err("Could not encode the frame.".to_string());
+    }
+    let mut out = vec![0_u8; need];
+    for index in 0..y_size {
+        out[index] = bytes[y_size - 1 - index];
+    }
+    let uv_pairs = (need - y_size) / 2;
+    for pair in 0..uv_pairs {
+        let src = y_size + (uv_pairs - 1 - pair) * 2;
+        let dst = y_size + pair * 2;
+        out[dst] = bytes[src];
+        out[dst + 1] = bytes[src + 1];
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
 pub(super) fn encode_preview(bytes: &[u8], mode: Mode) -> Result<(Vec<u8>, u32, u32), String> {
+    encode_preview_oriented(bytes, mode, false)
+}
+
+pub(super) fn encode_preview_oriented(
+    bytes: &[u8],
+    mode: Mode,
+    rotate_180: bool,
+) -> Result<(Vec<u8>, u32, u32), String> {
     if mode.format == PixelFormat::Nv12 {
         let (width, height) = preview_size(mode.width, mode.height);
         if width == mode.width && height == mode.height {
+            if rotate_180 {
+                let rotated = rotate_nv12_180(bytes, width, height)?;
+                return Ok((nv12_to_jpeg(&rotated, width, height)?, width, height));
+            }
             return Ok((nv12_to_jpeg(bytes, mode.width, mode.height)?, width, height));
         }
         let scaled = scale_nv12(bytes, mode.width, mode.height, width, height)?;
-        return Ok((nv12_to_jpeg(&scaled, width, height)?, width, height));
+        let oriented = if rotate_180 {
+            rotate_nv12_180(&scaled, width, height)?
+        } else {
+            scaled
+        };
+        return Ok((nv12_to_jpeg(&oriented, width, height)?, width, height));
     }
-    let (rgb, width, height) = match mode.format {
+    let (mut rgb, width, height) = match mode.format {
         PixelFormat::Mjpeg => mjpeg_to_rgb(bytes)?,
         PixelFormat::Yuy2 => (
             yuy2_to_rgb(bytes, mode.width, mode.height)?,
@@ -149,13 +201,19 @@ pub(super) fn encode_preview(bytes: &[u8], mode: Mode) -> Result<(Vec<u8>, u32, 
     };
     let (preview_width, preview_height) = preview_size(width, height);
     if preview_width == width && preview_height == height {
+        if rotate_180 {
+            rotate_rgb_180(&mut rgb);
+        }
         return Ok((
             compress_rgb(&rgb, width, height)?,
             preview_width,
             preview_height,
         ));
     }
-    let scaled = scale_rgb(&rgb, width, height, preview_width, preview_height)?;
+    let mut scaled = scale_rgb(&rgb, width, height, preview_width, preview_height)?;
+    if rotate_180 {
+        rotate_rgb_180(&mut scaled);
+    }
     Ok((
         compress_rgb(&scaled, preview_width, preview_height)?,
         preview_width,
@@ -163,15 +221,35 @@ pub(super) fn encode_preview(bytes: &[u8], mode: Mode) -> Result<(Vec<u8>, u32, 
     ))
 }
 
+#[cfg(test)]
 pub(super) fn encode_full_preview(bytes: &[u8], mode: Mode) -> Result<(Vec<u8>, u32, u32), String> {
+    encode_full_preview_oriented(bytes, mode, false)
+}
+
+pub(super) fn encode_full_preview_oriented(
+    bytes: &[u8],
+    mode: Mode,
+    rotate_180: bool,
+) -> Result<(Vec<u8>, u32, u32), String> {
     if mode.format == PixelFormat::Nv12 {
+        if rotate_180 {
+            let rotated = rotate_nv12_180(bytes, mode.width, mode.height)?;
+            return Ok((
+                nv12_to_jpeg(&rotated, mode.width, mode.height)?,
+                mode.width,
+                mode.height,
+            ));
+        }
         return Ok((
             nv12_to_jpeg(bytes, mode.width, mode.height)?,
             mode.width,
             mode.height,
         ));
     }
-    let (rgb, width, height) = rgb_frame(bytes, mode)?;
+    let (mut rgb, width, height) = rgb_frame(bytes, mode)?;
+    if rotate_180 {
+        rotate_rgb_180(&mut rgb);
+    }
     Ok((compress_rgb(&rgb, width, height)?, width, height))
 }
 

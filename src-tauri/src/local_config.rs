@@ -316,9 +316,17 @@ pub(crate) fn save_document(root: &Path, config: &Value) -> Result<(), String> {
     }
     #[cfg(test)]
     if !config_in_database(root) {
-        return write_json_file(&config_file(root), config);
+        let outcome = write_json_file(&config_file(root), config);
+        if outcome.is_ok() {
+            crate::camera::invalidate_rotate_cache();
+        }
+        return outcome;
     }
-    crate::app_db::save_config(root, config)
+    let outcome = crate::app_db::save_config(root, config);
+    if outcome.is_ok() {
+        crate::camera::invalidate_rotate_cache();
+    }
+    outcome
 }
 
 #[cfg(test)]

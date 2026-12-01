@@ -27,6 +27,7 @@ export type CameraSettings = {
 	focus: number | null;
 	brightness: number;
 	contrast: number;
+	rotate180: boolean;
 	scale: CameraScale | null;
 };
 
@@ -164,6 +165,28 @@ export function readUvcSettings(camera: unknown): UvcSettings {
 	};
 }
 
+/** Saved preview exposure/gain for `index`, preferring per-camera `byIndex` over `uvcSettings`. */
+export function readCameraExposureGain(
+	camera: unknown,
+	index: number,
+): { exposureAbsolute: number; gain: number } {
+	const uvc = readUvcSettings(camera);
+	const data = objectField(camera);
+	const byIndex = objectField(data.byIndex);
+	const record = Object.hasOwn(byIndex, String(index))
+		? objectField(byIndex[String(index)])
+		: {};
+	return {
+		exposureAbsolute: intField(
+			record.exposureAbsolute,
+			uvc.exposureAbsolute,
+			-13,
+			20000,
+		),
+		gain: intField(record.gain, uvc.gain, 0, 255),
+	};
+}
+
 function levelValue(value: unknown): number | null {
 	if (typeof value !== "number" || !Number.isInteger(value)) return null;
 	if (value < 0 || value > 100) return null;
@@ -177,6 +200,7 @@ function levels(settings: CameraSettings): Record<string, unknown> {
 		focus: settings.focus,
 		brightness: settings.brightness,
 		contrast: settings.contrast,
+		rotate180: settings.rotate180,
 	};
 	// Leave scale out when it is unset so the stored record can keep its own.
 	if (settings.scale) record.scale = settings.scale;
@@ -204,6 +228,7 @@ export function defaultCameraSettings(index: number): CameraSettings {
 		focus: null,
 		brightness: 50,
 		contrast: 50,
+		rotate180: false,
 		scale: null,
 	};
 }
@@ -218,6 +243,7 @@ function settingsFrom(value: unknown, index: number): CameraSettings {
 		focus: Object.hasOwn(data, "focus") ? levelValue(data.focus) : null,
 		brightness: levelValue(data.brightness) ?? 50,
 		contrast: levelValue(data.contrast) ?? 50,
+		rotate180: data.rotate180 === true,
 		scale: readCameraScale(data.scale),
 	};
 }
