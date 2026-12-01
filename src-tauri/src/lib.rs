@@ -14,6 +14,7 @@ mod local_config;
 mod metrology;
 mod part_size;
 mod results;
+mod sam;
 mod training;
 mod vision;
 
@@ -35,6 +36,8 @@ pub fn run() {
             }
             // Optional. A missing file logs a warning and leaves YOLO detection alone.
             dinov2::load_on_startup();
+            // Optional. Missing SAM files leave the sessions unloaded and YOLO/DINOv2 alone.
+            sam::load_on_startup();
             catalogue::load_on_startup();
             // A missing catalogue warns and leaves the match list empty.
             app.manage(catalog::CatalogStore::open());
@@ -75,6 +78,7 @@ pub fn run() {
             detect::benchmark_detect,
             detect::model_class_names,
             dinov2::dinov2_status,
+            sam::sam_status,
             dinov2::dino_model_status,
             dinov2::set_dino_model,
             catalogue::import_catalogue,
