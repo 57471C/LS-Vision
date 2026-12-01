@@ -63,6 +63,9 @@ export type MetrologySettings = {
 	minContourAreaPx: number;
 	lengthToleranceMm: number;
 	diameterToleranceMm: number;
+	useSam: boolean;
+	samMaskThreshold: number;
+	samContourEpsilon: number;
 };
 
 export const METROLOGY_DEFAULTS: MetrologySettings = {
@@ -73,6 +76,9 @@ export const METROLOGY_DEFAULTS: MetrologySettings = {
 	minContourAreaPx: 200,
 	lengthToleranceMm: 1.5,
 	diameterToleranceMm: 0.8,
+	useSam: true,
+	samMaskThreshold: 0,
+	samContourEpsilon: 0.004,
 };
 
 function finite(value: unknown): number | null {
@@ -137,6 +143,19 @@ export function readMetrology(value: unknown): MetrologySettings {
 			0,
 			1_000,
 			METROLOGY_DEFAULTS.diameterToleranceMm,
+		),
+		useSam: row.useSam !== false,
+		samMaskThreshold: clamp(
+			row.samMaskThreshold,
+			-10,
+			10,
+			METROLOGY_DEFAULTS.samMaskThreshold,
+		),
+		samContourEpsilon: clamp(
+			row.samContourEpsilon,
+			0,
+			0.1,
+			METROLOGY_DEFAULTS.samContourEpsilon,
 		),
 	};
 }
@@ -327,6 +346,103 @@ function arrowPoints(
 	return `${tipX},${tipY} ${lx},${ly} ${rx},${ry}`;
 }
 
+export function contourBounds(
+	points: readonly [number, number][],
+): OverlayBox | null {
+	if (points.length < 3) return null;
+	let minX = Number.POSITIVE_INFINITY;
+	let minY = Number.POSITIVE_INFINITY;
+	let maxX = Number.NEGATIVE_INFINITY;
+	let maxY = Number.NEGATIVE_INFINITY;
+	for (const point of points) {
+		if (!Array.isArray(point) || point.length < 2) continue;
+		const [x, y] = point;
+		if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+		if (x < minX) minX = x;
+		if (y < minY) minY = y;
+		if (x > maxX) maxX = x;
+		if (y > maxY) maxY = y;
+	}
+	const w = maxX - minX;
+	const h = maxY - minY;
+	if (!(w > 0 && h > 0)) return null;
+	return { x: minX, y: minY, w, h };
+}
+
+function pointInPolygon(
+	px: number,
+	py: number,
+	contour: readonly [number, number][],
+): boolean {
+	let inside = false;
+	for (let i = 0, j = contour.length - 1; i < contour.length; j = i++) {
+		const [xi, yi] = contour[i];
+		const [xj, yj] = contour[j];
+		const intersects =
+			yi > py !== yj > py &&
+			px < ((xj - xi) * (py - yi)) / (yj - yi) + xi;
+		if (intersects) inside = !inside;
+	}
+	return inside;
+}
+
+function boxHitsContour(
+	box: OverlayBox,
+	contour: readonly [number, number][],
+): boolean {
+	for (const [px, py] of contour) {
+		if (
+			px >= box.x &&
+			px <= box.x + box.w &&
+			py >= box.y &&
+			py <= box.y + box.h
+		) {
+			return true;
+		}
+	}
+	const samples: [number, number][] = [
+		[box.x + box.w / 2, box.y + box.h / 2],
+		[box.x, box.y],
+		[box.x + box.w, box.y],
+		[box.x + box.w, box.y + box.h],
+		[box.x, box.y + box.h],
+	];
+	for (const [sx, sy] of samples) {
+		if (pointInPolygon(sx, sy, contour)) return true;
+	}
+	return false;
+}
+
+function contourSlabExtent(
+	contour: readonly [number, number][],
+	ox: number,
+	oy: number,
+	dx: number,
+	dy: number,
+	px: number,
+	py: number,
+	slabHalf: number,
+): number {
+	let maxProj = 0;
+	let anyInSlab = false;
+	for (const [x, y] of contour) {
+		const rx = x - ox;
+		const ry = y - oy;
+		const along = rx * dx + ry * dy;
+		const perp = Math.abs(rx * px + ry * py);
+		if (perp <= slabHalf && along > maxProj) {
+			maxProj = along;
+			anyInSlab = true;
+		}
+	}
+	if (anyInSlab) return maxProj;
+	for (const [x, y] of contour) {
+		const along = (x - ox) * dx + (y - oy) * dy;
+		if (along > maxProj) maxProj = along;
+	}
+	return maxProj;
+}
+
 function layoutSpan(
 	span: MetrologySpan,
 	index: number,
@@ -335,6 +451,7 @@ function layoutSpan(
 	avoids: readonly OverlayBox[],
 	bounds: OverlayBox | null,
 	unit: number,
+	contour?: readonly [number, number][],
 ): DimensionMark | null {
 	const dx = span.x2 - span.x1;
 	const dy = span.y2 - span.y1;
@@ -350,24 +467,102 @@ function layoutSpan(
 	const gap = 6 * unit;
 	const labelH = font + padY * 2;
 	const labelW = Math.ceil(span.text.length * font * 0.62) + padX * 2;
-	const other = spans.find((_, itemIndex) => itemIndex !== index);
-	const otherHalf = other
-		? Math.hypot(other.x2 - other.x1, other.y2 - other.y1) / 2
-		: 0;
 	const halfNormal = Math.abs(nx) * labelW * 0.5 + Math.abs(ny) * labelH * 0.5;
 	const halfAlong = Math.abs(ux) * labelW * 0.5 + Math.abs(uy) * labelH * 0.5;
-	const offset = otherHalf + gap + halfNormal;
 	const arrowLen = Math.min(7 * unit, length * 0.22);
 	const arrowHalf = arrowLen * 0.45;
-	const endOffset = arrowLen + gap + halfAlong;
 	const mx = (span.x1 + span.x2) / 2;
 	const my = (span.y1 + span.y2) / 2;
-	const candidates = [
-		{ cx: mx + nx * offset, cy: my + ny * offset, bias: 0 },
-		{ cx: mx - nx * offset, cy: my - ny * offset, bias: 0 },
-		{ cx: span.x2 + ux * endOffset, cy: span.y2 + uy * endOffset, bias: 1 },
-		{ cx: span.x1 - ux * endOffset, cy: span.y1 - uy * endOffset, bias: 1 },
-	];
+	const hasContour = Array.isArray(contour) && contour.length >= 3;
+
+	const candidates = hasContour
+		? (() => {
+				const posN = contourSlabExtent(
+					contour,
+					mx,
+					my,
+					nx,
+					ny,
+					ux,
+					uy,
+					halfAlong + gap,
+				);
+				const negN = contourSlabExtent(
+					contour,
+					mx,
+					my,
+					-nx,
+					-ny,
+					ux,
+					uy,
+					halfAlong + gap,
+				);
+				const posU = contourSlabExtent(
+					contour,
+					span.x2,
+					span.y2,
+					ux,
+					uy,
+					nx,
+					ny,
+					halfNormal + gap,
+				);
+				const negU = contourSlabExtent(
+					contour,
+					span.x1,
+					span.y1,
+					-ux,
+					-uy,
+					nx,
+					ny,
+					halfNormal + gap,
+				);
+				return [
+					{
+						cx: mx + nx * (posN + gap + halfNormal),
+						cy: my + ny * (posN + gap + halfNormal),
+						bias: 0,
+					},
+					{
+						cx: mx - nx * (negN + gap + halfNormal),
+						cy: my - ny * (negN + gap + halfNormal),
+						bias: 0,
+					},
+					{
+						cx: span.x2 + ux * (Math.max(posU, arrowLen) + gap + halfAlong),
+						cy: span.y2 + uy * (Math.max(posU, arrowLen) + gap + halfAlong),
+						bias: 0.5,
+					},
+					{
+						cx: span.x1 - ux * (Math.max(negU, arrowLen) + gap + halfAlong),
+						cy: span.y1 - uy * (Math.max(negU, arrowLen) + gap + halfAlong),
+						bias: 0.5,
+					},
+				];
+			})()
+		: (() => {
+				const other = spans.find((_, itemIndex) => itemIndex !== index);
+				const otherHalf = other
+					? Math.hypot(other.x2 - other.x1, other.y2 - other.y1) / 2
+					: 0;
+				const offset = otherHalf + gap + halfNormal;
+				const endOffset = arrowLen + gap + halfAlong;
+				return [
+					{ cx: mx + nx * offset, cy: my + ny * offset, bias: 0 },
+					{ cx: mx - nx * offset, cy: my - ny * offset, bias: 0 },
+					{
+						cx: span.x2 + ux * endOffset,
+						cy: span.y2 + uy * endOffset,
+						bias: 1,
+					},
+					{
+						cx: span.x1 - ux * endOffset,
+						cy: span.y1 - uy * endOffset,
+						bias: 1,
+					},
+				];
+			})();
+
 	let best: OverlayBox | null = null;
 	let bestScore = Number.POSITIVE_INFINITY;
 	const anchor = avoids[0] ?? null;
@@ -379,7 +574,10 @@ function layoutSpan(
 		for (const avoid of avoids) {
 			if (overlaps(placed, avoid)) score += 10;
 		}
-		if (anchor) {
+		if (hasContour) {
+			if (boxHitsContour(placed, contour)) score += 10;
+			score += Math.hypot(candidate.cx - mx, candidate.cy - my) * 0.02;
+		} else if (anchor) {
 			score -=
 				Math.hypot(
 					candidate.cx - (anchor.x + anchor.w / 2),
@@ -423,6 +621,7 @@ export function layoutDimensions(
 	avoids: readonly OverlayBox[],
 	bounds: OverlayBox | null,
 	unit: number,
+	contour?: readonly [number, number][],
 ): DimensionMark[] {
 	const safeUnit = Number.isFinite(unit) && unit > 0 ? unit : 1;
 	const marks: DimensionMark[] = [];
@@ -436,6 +635,7 @@ export function layoutDimensions(
 			[...avoids, ...taken],
 			bounds,
 			safeUnit,
+			contour,
 		);
 		if (!mark) continue;
 		taken.push({

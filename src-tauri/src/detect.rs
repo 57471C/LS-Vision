@@ -1959,15 +1959,65 @@ fn raw_rgb(frame: &RawFrame) -> Result<(&[u8], u32, u32), String> {
     Ok((&frame.data[..expected], frame.width, frame.height))
 }
 
-fn apply_sam_outlines(rgb: &[u8], width: u32, height: u32, detections: &mut [Detection]) {
-    if detections.is_empty() || !crate::sam::is_loaded() {
-        return;
+fn catalogue_matched_ic(item: &Detection) -> Option<String> {
+    item.two_pass.as_ref().and_then(|pass| {
+        let catalogue_hit = matches!(
+            pass.status,
+            crate::catalog::MatchStatus::MatchedBom | crate::catalog::MatchStatus::WrongPart
+        );
+        let ic = pass.resolved_ic.as_deref().unwrap_or("").trim();
+        if catalogue_hit && !ic.is_empty() {
+            Some(ic.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn resolve_sam_segments(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    groups: &mut [&mut [Detection]],
+    want_visual_sam: bool,
+    want_metrology_sam: bool,
+    options: crate::sam::SamOptions,
+) -> Vec<Vec<Option<crate::sam::SamSegment>>> {
+    let mut out: Vec<Vec<Option<crate::sam::SamSegment>>> = groups
+        .iter()
+        .map(|group| vec![None; group.len()])
+        .collect();
+    if (!want_visual_sam && !want_metrology_sam) || !crate::sam::is_loaded() {
+        return out;
     }
-    let boxes: Vec<[i32; 4]> = detections.iter().map(|item| item.bbox).collect();
-    let outlines = crate::sam::outline_boxes(rgb, width, height, &boxes);
-    for (detection, outline) in detections.iter_mut().zip(outlines) {
-        detection.sam_outline = outline;
+    let mut targets = Vec::new();
+    let mut boxes = Vec::new();
+    for (group_idx, group) in groups.iter().enumerate() {
+        for (det_idx, item) in group.iter().enumerate() {
+            let need = want_visual_sam
+                || (want_metrology_sam
+                    && !crate::metrology::is_label_class(item.class_id)
+                    && catalogue_matched_ic(item).is_some());
+            if need {
+                targets.push((group_idx, det_idx));
+                boxes.push(item.bbox);
+            }
+        }
     }
+    if boxes.is_empty() {
+        return out;
+    }
+    let segments = crate::sam::segment_boxes(rgb, width, height, &boxes, options);
+    for ((group_idx, det_idx), segment) in targets.into_iter().zip(segments) {
+        if want_visual_sam {
+            groups[group_idx][det_idx].sam_outline =
+                segment.as_ref().map(|seg| seg.outline.clone());
+        }
+        if want_metrology_sam {
+            out[group_idx][det_idx] = segment;
+        }
+    }
+    out
 }
 
 fn detect_pixels(
@@ -2008,6 +2058,17 @@ fn detect_pixels(
         .unwrap_or(DetectPlan::FullFrame);
     let include_candidates = document.as_ref().is_some_and(catalog_debug);
     let bom_ics = crate::catalog::bom_ic_set(active_bom_ics);
+    let metrology_settings = crate::metrology::settings_from(document.as_ref());
+    let sam_ready = crate::sam::is_loaded();
+    let want_visual_sam = sam_outlines && sam_ready;
+    let want_metrology_sam = metrology_settings.enabled
+        && metrology_settings.use_sam
+        && sam_ready
+        && crate::metrology::has_camera_scale(document.as_ref(), width);
+    let sam_options = crate::sam::SamOptions {
+        mask_threshold: metrology_settings.sam_mask_threshold,
+        contour_epsilon: metrology_settings.sam_contour_epsilon,
+    };
     // No slot is the full frame, in the same object the page already reads.
     // Saved slots that are all off return an empty list, not the full frame.
     let slots = match plan {
@@ -2044,16 +2105,25 @@ fn detect_pixels(
                         include_candidates,
                         feedback_n,
                     );
+                    let mut groups = [&mut found.detections[..]];
+                    let sam_groups = resolve_sam_segments(
+                        rgb,
+                        width,
+                        height,
+                        &mut groups,
+                        want_visual_sam,
+                        want_metrology_sam,
+                        sam_options,
+                    );
+                    let metrology_sam = want_metrology_sam.then_some(sam_groups[0].as_slice());
                     catalog.extend(apply_metrology(
                         document.as_ref(),
                         rgb,
                         width,
                         height,
                         &mut found.detections,
+                        metrology_sam,
                     ));
-                    if sam_outlines && crate::sam::is_loaded() && !found.detections.is_empty() {
-                        apply_sam_outlines(rgb, width, height, &mut found.detections);
-                    }
                     Ok(detection_value(found, dinov2, catalog))
                 }
                 Err(message) => Ok(failure(&model_status_message(&message))),
@@ -2094,7 +2164,7 @@ fn detect_pixels(
                     cutoff,
                 );
                 let feedback_n = feedback_count(dino_feedback, found.kind, document.as_ref());
-                let mut catalog = attach_catalog(
+                let catalog = attach_catalog(
                     rgb,
                     width,
                     height,
@@ -2104,13 +2174,6 @@ fn detect_pixels(
                     include_candidates,
                     feedback_n,
                 );
-                catalog.extend(apply_metrology(
-                    document.as_ref(),
-                    rgb,
-                    width,
-                    height,
-                    &mut found.detections,
-                ));
                 slot_results.push(SlotResult {
                     slot,
                     found,
@@ -2121,22 +2184,32 @@ fn detect_pixels(
             Err(message) => return Ok(failure(&model_status_message(&message))),
         }
     }
-    if sam_outlines && crate::sam::is_loaded() {
-        let all_boxes: Vec<[i32; 4]> = slot_results
-            .iter()
-            .flat_map(|entry| entry.found.detections.iter().map(|item| item.bbox))
+    let sam_groups = {
+        let mut groups: Vec<&mut [Detection]> = slot_results
+            .iter_mut()
+            .map(|entry| entry.found.detections.as_mut_slice())
             .collect();
-        if !all_boxes.is_empty() {
-            let mut outlines = crate::sam::outline_boxes(rgb, width, height, &all_boxes).into_iter();
-            for entry in &mut slot_results {
-                for detection in &mut entry.found.detections {
-                    detection.sam_outline = outlines.next().flatten();
-                }
-            }
-        }
-    }
+        resolve_sam_segments(
+            rgb,
+            width,
+            height,
+            &mut groups,
+            want_visual_sam,
+            want_metrology_sam,
+            sam_options,
+        )
+    };
     let mut rows = Vec::with_capacity(slot_results.len());
-    for entry in slot_results {
+    for (mut entry, sam_segments) in slot_results.into_iter().zip(sam_groups) {
+        let metrology_sam = want_metrology_sam.then_some(sam_segments.as_slice());
+        entry.catalog.extend(apply_metrology(
+            document.as_ref(),
+            rgb,
+            width,
+            height,
+            &mut entry.found.detections,
+            metrology_sam,
+        ));
         let mut row = detection_value(entry.found, entry.dinov2, entry.catalog);
         if let Some(object) = row.as_object_mut() {
             object.insert("slot".to_string(), json!(entry.slot));
@@ -2195,31 +2268,24 @@ fn apply_metrology(
     width: u32,
     height: u32,
     detections: &mut [Detection],
+    sam_segments: Option<&[Option<crate::sam::SamSegment>]>,
 ) -> Vec<String> {
     if detections.is_empty() {
         return Vec::new();
     }
     let boxes: Vec<crate::metrology::BoxMeasure> = detections
         .iter()
-        .map(|item| {
-            let resolved = item.two_pass.as_ref().and_then(|pass| {
-                let catalogue_hit = matches!(
-                    pass.status,
-                    crate::catalog::MatchStatus::MatchedBom
-                        | crate::catalog::MatchStatus::WrongPart
-                );
-                let ic = pass.resolved_ic.as_deref().unwrap_or("").trim();
-                if catalogue_hit && !ic.is_empty() {
-                    Some(ic.to_string())
-                } else {
-                    None
-                }
-            });
+        .enumerate()
+        .map(|(index, item)| {
+            let resolved = catalogue_matched_ic(item);
+            let segment = sam_segments.and_then(|list| list.get(index)).and_then(|s| s.as_ref());
             crate::metrology::BoxMeasure {
                 bbox: item.bbox,
                 matched: resolved.is_some(),
                 ic: resolved.unwrap_or_default(),
                 class_id: item.class_id,
+                sam_outline: segment.map(|seg| seg.outline.clone()),
+                sam_mask: segment.and_then(|seg| seg.mask_crop.clone()),
             }
         })
         .collect();
@@ -3676,6 +3742,9 @@ mod tests {
             min_contour_area_px: 200.0,
             length_tolerance_mm: 1.5,
             diameter_tolerance_mm: 0.8,
+            use_sam: true,
+            sam_mask_threshold: 0.0,
+            sam_contour_epsilon: 0.004,
         };
         // 100 px at 0.25 mm/px is about 25 mm, against an expected 40 mm.
         let wrong_scale = 0.25_f64;
@@ -3689,6 +3758,8 @@ mod tests {
                 matched: true,
                 ic: "FAST-00124".to_string(),
                 class_id: 0,
+                sam_outline: None,
+                sam_mask: None,
             }];
             let (measured, lines) =
                 crate::metrology::measure_report(Some(&document), pixels, w, h, &boxes);
@@ -3737,7 +3808,7 @@ mod tests {
                 },
                 matched_box(bbox, "FAST-00124"),
             ];
-            let attached = apply_metrology(Some(&document), pixels, w, h, &mut detections);
+            let attached = apply_metrology(Some(&document), pixels, w, h, &mut detections, None);
             assert!(detections[0].metrology.is_none(), "{label} unrecognized");
             let metrology = detections[1].metrology.as_ref().expect(label);
             assert!(!metrology.spans.is_empty(), "{label} payload spans");
@@ -3911,18 +3982,31 @@ mod tests {
         let (mut detections, _) = run_model(&model, &rgb, width, height, None, 0.45).unwrap();
         assert!(!detections.is_empty(), "expected detections on Example3.jpg");
 
-        // When SAM is unloaded, apply_sam_outlines leaves samOutline absent.
+        // When SAM is unloaded, resolve_sam_segments leaves samOutline absent.
         let missing = std::env::temp_dir().join("ls-vision-detect-sam-unloaded");
         let _ = crate::sam::load_from_paths(
             &missing.join(crate::sam::ENCODER_FILE),
             &missing.join(crate::sam::DECODER_FILE),
         );
-        apply_sam_outlines(&rgb, width, height, &mut detections);
+        {
+            let mut groups = [&mut detections[..]];
+            let segs = resolve_sam_segments(
+                &rgb,
+                width,
+                height,
+                &mut groups,
+                true,
+                false,
+                crate::sam::SamOptions::default(),
+            );
+            assert!(segs[0].iter().all(Option::is_none));
+        }
         assert!(detections.iter().all(|item| item.sam_outline.is_none()));
         let without_sam = serde_json::to_value(&detections[0]).unwrap();
         assert!(without_sam.get("samOutline").is_none());
 
-        // When SAM models are present, apply_sam_outlines attaches polygon outlines.
+        // When SAM models are present, visual layer 3 attaches samOutline while
+        // keeping metrology decoupled unless want_metrology_sam is also true.
         let (enc, dec) = crate::sam::resolve_model_paths(
             std::env::current_exe().ok().as_deref(),
             None,
@@ -3935,7 +4019,31 @@ mod tests {
         let status = crate::sam::load_from_paths(&enc, &dec);
         assert!(status.loaded, "{}", status.message);
         let mut subset: Vec<Detection> = detections.into_iter().take(2).collect();
-        apply_sam_outlines(&rgb, width, height, &mut subset);
+        // Mark first box as catalogue-matched so metrology SAM target filtering can be verified.
+        subset[0].two_pass = Some(crate::catalog::TwoPassMatch {
+            bounding_box: subset[0].bbox,
+            status: crate::catalog::MatchStatus::MatchedBom,
+            resolved_ic: Some("TEST-IC".to_string()),
+            description: None,
+            part_type: None,
+            size: String::new(),
+            score: 0.9,
+            in_bom: true,
+            candidates: None,
+        });
+        {
+            let mut groups = [&mut subset[..]];
+            let segs = resolve_sam_segments(
+                &rgb,
+                width,
+                height,
+                &mut groups,
+                true,
+                false,
+                crate::sam::SamOptions::default(),
+            );
+            assert!(segs[0].iter().all(Option::is_none));
+        }
         assert!(subset.iter().any(|item| {
             item.sam_outline
                 .as_ref()
@@ -3943,5 +4051,26 @@ mod tests {
         }));
         let with_sam = serde_json::to_value(&subset[0]).unwrap();
         assert!(with_sam.get("samOutline").is_some());
+
+        // Operator path: want_visual_sam = false, want_metrology_sam = true
+        // omits samOutline from Detection while returning a SAM segment for matched boxes.
+        for item in &mut subset {
+            item.sam_outline = None;
+        }
+        {
+            let mut groups = [&mut subset[..]];
+            let segs = resolve_sam_segments(
+                &rgb,
+                width,
+                height,
+                &mut groups,
+                false,
+                true,
+                crate::sam::SamOptions::default(),
+            );
+            assert!(segs[0][0].is_some(), "expected SAM segment for matched box");
+            assert!(segs[0][1].is_none(), "unmatched box should skip SAM metrology");
+        }
+        assert!(subset.iter().all(|item| item.sam_outline.is_none()));
     }
 }

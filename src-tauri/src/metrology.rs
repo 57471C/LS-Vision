@@ -29,8 +29,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use opencv::core::{Mat, Point, Point2f, RotatedRect, Vec3b, Vector};
-use opencv::prelude::MatTraitConst;
+use opencv::core::{Mat, Point, Point2f, RotatedRect, Scalar, Vec3b, Vector};
+use opencv::prelude::{MatExprTraitConst, MatTraitConst};
 
 /// YOLO class index for a label. Those boxes are not measured.
 const LABEL_CLASS: usize = 3;
@@ -40,6 +40,9 @@ const DEFAULT_FIXED: u8 = 128;
 const DEFAULT_MIN_AREA: f64 = 200.0;
 const DEFAULT_LENGTH_TOLERANCE: f64 = 1.5;
 const DEFAULT_DIAMETER_TOLERANCE: f64 = 0.8;
+const DEFAULT_USE_SAM: bool = true;
+const DEFAULT_SAM_MASK_THRESHOLD: f32 = 0.0;
+const DEFAULT_SAM_CONTOUR_EPSILON: f64 = 0.004;
 /// A contour that fills the crop is the background, not the part.
 const MAX_PART_FRACTION: f64 = 0.92;
 
@@ -58,6 +61,9 @@ pub(crate) struct MetrologySettings {
     pub min_contour_area_px: f64,
     pub length_tolerance_mm: f64,
     pub diameter_tolerance_mm: f64,
+    pub use_sam: bool,
+    pub sam_mask_threshold: f32,
+    pub sam_contour_epsilon: f64,
 }
 
 impl MetrologySettings {
@@ -70,6 +76,9 @@ impl MetrologySettings {
             min_contour_area_px: DEFAULT_MIN_AREA,
             length_tolerance_mm: DEFAULT_LENGTH_TOLERANCE,
             diameter_tolerance_mm: DEFAULT_DIAMETER_TOLERANCE,
+            use_sam: DEFAULT_USE_SAM,
+            sam_mask_threshold: DEFAULT_SAM_MASK_THRESHOLD,
+            sam_contour_epsilon: DEFAULT_SAM_CONTOUR_EPSILON,
         }
     }
 }
@@ -122,6 +131,18 @@ pub(crate) struct BoxMeasure {
     pub ic: String,
     /// YOLO class index. Class 3 is left unmeasured.
     pub class_id: usize,
+    pub sam_outline: Option<Vec<[f64; 2]>>,
+    pub sam_mask: Option<crate::sam::SamMaskCrop>,
+}
+
+pub(crate) fn is_label_class(class_id: usize) -> bool {
+    class_id == LABEL_CLASS
+}
+
+pub(crate) fn has_camera_scale(document: Option<&Value>, frame_width: u32) -> bool {
+    document
+        .and_then(|doc| mm_per_px(doc, frame_width))
+        .is_some()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -177,6 +198,22 @@ fn parse_settings(value: &Value) -> MetrologySettings {
             0.0,
             1_000.0,
             DEFAULT_DIAMETER_TOLERANCE,
+        ),
+        use_sam: map
+            .get("useSam")
+            .and_then(Value::as_bool)
+            .unwrap_or(DEFAULT_USE_SAM),
+        sam_mask_threshold: clamp_number(
+            map.get("samMaskThreshold"),
+            -10.0,
+            10.0,
+            f64::from(DEFAULT_SAM_MASK_THRESHOLD),
+        ) as f32,
+        sam_contour_epsilon: clamp_number(
+            map.get("samContourEpsilon"),
+            0.0,
+            0.1,
+            DEFAULT_SAM_CONTOUR_EPSILON,
         ),
     }
 }
@@ -438,24 +475,56 @@ pub(crate) fn measure_report(
         if let Some(mm) = diameter_override {
             local.diameter_tolerance_mm = mm;
         }
-        let result = if method.is_empty() || method == "custom" {
-            let expected = expected_from(&method, &kind, &dimensions);
-            measure_rgb(rgb, width, height, item.bbox, &local, mm, &expected)
+        let rules = crate::part_size::measurement_rules(&dimensions);
+        let sam_method = sam_method_for(&method, &kind, &rules);
+        let sam_result = if settings.use_sam && item.sam_outline.is_some() {
+            if sam_method.is_empty() || sam_method == "custom" {
+                let expected = expected_from(&method, &kind, &dimensions);
+                measure_generic_from_sam(
+                    item.sam_outline.as_deref(),
+                    width,
+                    height,
+                    &local,
+                    mm,
+                    &expected,
+                )
+            } else {
+                measure_method_from_sam(
+                    item.sam_outline.as_deref(),
+                    item.sam_mask.as_ref(),
+                    width,
+                    height,
+                    &settings,
+                    mm,
+                    &dimensions,
+                    sam_method,
+                    &kind,
+                    &tolerances,
+                )
+            }
         } else {
-            measure_method_for(
-                rgb,
-                width,
-                height,
-                item.bbox,
-                &settings,
-                mm,
-                "",
-                &dimensions,
-                &method,
-                &kind,
-                &tolerances,
-            )
+            None
         };
+        let result = sam_result.or_else(|| {
+            if method.is_empty() || method == "custom" {
+                let expected = expected_from(&method, &kind, &dimensions);
+                measure_rgb(rgb, width, height, item.bbox, &local, mm, &expected)
+            } else {
+                measure_method_for(
+                    rgb,
+                    width,
+                    height,
+                    item.bbox,
+                    &settings,
+                    mm,
+                    "",
+                    &dimensions,
+                    &method,
+                    &kind,
+                    &tolerances,
+                )
+            }
+        });
         match result {
             Some(result) => {
                 let status = match result.status {
@@ -494,6 +563,286 @@ fn log_line(lines: &mut Vec<String>, message: impl Into<String>) {
     let message = message.into();
     eprintln!("{message}");
     lines.push(message);
+}
+
+fn sam_method_for(
+    method: &str,
+    kind: &str,
+    rules: &crate::part_size::MeasurementRules,
+) -> &'static str {
+    match method.trim().to_ascii_lowercase().as_str() {
+        "bolt" => return "bolt",
+        "nut" => return "nut",
+        "washer" => return "washer",
+        "cable_tie" | "cabletie" => return "cable_tie",
+        "spring" => return "spring",
+        _ => {}
+    }
+    let norm_kind: String = kind
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|ch| if ch == '-' || ch == ' ' { '_' } else { ch })
+        .collect();
+    if rules.diameter_key == Some("threadmm")
+        || matches!(
+            norm_kind.as_str(),
+            "bolt"
+                | "screw"
+                | "hex_bolt"
+                | "socket_bolt"
+                | "cap_screw"
+                | "set_screw"
+                | "flange_bolt"
+                | "carriage_bolt"
+        )
+    {
+        return "bolt";
+    }
+    if rules.diameter_key == Some("afmm") || norm_kind == "nut" {
+        return "nut";
+    }
+    if matches!(norm_kind.as_str(), "washer" | "spacer" | "crush_tube")
+        || (rules.diameter_key == Some("odmm") && rules.length_key == Some("thicknessmm"))
+    {
+        return "washer";
+    }
+    if matches!(norm_kind.as_str(), "cable_tie" | "cabletie") {
+        return "cable_tie";
+    }
+    if norm_kind == "spring" {
+        return "spring";
+    }
+    ""
+}
+
+fn measure_generic_from_sam(
+    sam_outline: Option<&[[f64; 2]]>,
+    width: u32,
+    height: u32,
+    settings: &MetrologySettings,
+    mm_per_px: f64,
+    expected: &ExpectedSize,
+) -> Option<MetrologyResult> {
+    let outline = sam_outline?;
+    let fill_crop = rasterize_outline_crop(outline, width, height)?;
+    let hit = caliper_from_outline(
+        outline,
+        f64::from(fill_crop.origin_x),
+        f64::from(fill_crop.origin_y),
+        settings,
+    )?;
+    generic_from_sam_hit(hit, &fill_crop, mm_per_px, expected, settings)
+}
+
+fn clip_sam_gauges(
+    gauges: &mut [Gauge],
+    mask: &[u8],
+    width: i32,
+    height: i32,
+    method: &str,
+) {
+    for gauge in gauges {
+        if method == "washer" && gauge.kind == "inner_diameter" {
+            continue;
+        }
+        let bridge_holes = method == "washer" && gauge.kind == "outer_diameter";
+        if let Some(clipped) = clip_line_to_mask(mask, width, height, gauge.line, bridge_holes) {
+            gauge.line = clipped;
+        }
+    }
+}
+
+fn measure_method_from_sam(
+    sam_outline: Option<&[[f64; 2]]>,
+    sam_mask: Option<&crate::sam::SamMaskCrop>,
+    frame_w: u32,
+    frame_h: u32,
+    settings: &MetrologySettings,
+    mm_per_px: f64,
+    dimensions: &Value,
+    method: &str,
+    kind: &str,
+    tolerances: &HashMap<String, f64>,
+) -> Option<MetrologyResult> {
+    if !(mm_per_px.is_finite() && mm_per_px > 0.0) {
+        return None;
+    }
+    let outline = sam_outline?;
+    let fill_crop = rasterize_outline_crop(outline, frame_w, frame_h)?;
+    let pairs = named_sizes(method, dimensions);
+    let rules = crate::part_size::measurement_rules(dimensions);
+    let (origin_x, origin_y, gauges) = match method {
+        "bolt" => {
+            let ox = f64::from(fill_crop.origin_x);
+            let oy = f64::from(fill_crop.origin_y);
+            let hit = caliper_from_outline(outline, ox, oy, settings)?;
+            let axes = axes_of(hit.rect)?;
+            let mut gauges = sam_bolt_gauges_from_mask(
+                &fill_crop.mask,
+                fill_crop.width,
+                fill_crop.height,
+                &axes,
+                &pairs,
+                &rules,
+            );
+            if let Some(list) = gauges.as_mut() {
+                clip_sam_gauges(list, &fill_crop.mask, fill_crop.width, fill_crop.height, method);
+            }
+            (ox, oy, gauges)
+        }
+        "washer" => {
+            let crop = sam_mask.unwrap_or(&fill_crop);
+            let ox = f64::from(crop.origin_x);
+            let oy = f64::from(crop.origin_y);
+            let hit = caliper_from_outline(outline, ox, oy, settings)?;
+            let axes = axes_of(hit.rect)?;
+            let mut gauges =
+                washer_gauges_from_mask(&crop.mask, crop.width, crop.height, &axes, &pairs, &rules);
+            if let Some(list) = gauges.as_mut() {
+                clip_sam_gauges(list, &crop.mask, crop.width, crop.height, method);
+            }
+            (ox, oy, gauges)
+        }
+        "nut" | "cable_tie" | "spring" => {
+            let ox = f64::from(fill_crop.origin_x);
+            let oy = f64::from(fill_crop.origin_y);
+            let hit = caliper_from_outline(outline, ox, oy, settings)?;
+            let mut axes = axes_of(hit.rect)?;
+            if let Some(fitted_long) = fit_axis_inside_mask(
+                &fill_crop.mask,
+                fill_crop.width,
+                fill_crop.height,
+                axes.long,
+                axes.short,
+                axes.short_px,
+            ) {
+                axes.long = fitted_long;
+            }
+            if let Some(fitted_short) = fit_axis_inside_mask(
+                &fill_crop.mask,
+                fill_crop.width,
+                fill_crop.height,
+                axes.short,
+                axes.long,
+                axes.long_px,
+            ) {
+                axes.short = fitted_short;
+            }
+            let gauges = match method {
+                "nut" => Some(nut_gauges(&axes, &pairs, &rules)),
+                "cable_tie" => Some(cable_gauges(&axes, &pairs, &rules)),
+                "spring" => Some(spring_gauges(&axes, &pairs, &rules)),
+                _ => None,
+            };
+            (ox, oy, gauges)
+        }
+        _ => (0.0, 0.0, None),
+    };
+    if let Some(gauges) = gauges {
+        return result_from_gauges(
+            &gauges,
+            origin_x,
+            origin_y,
+            mm_per_px,
+            &crate::part_size::canonical(method, kind, dimensions),
+            settings,
+            &pairs,
+            tolerances,
+        );
+    }
+    let hit = caliper_from_outline(
+        outline,
+        f64::from(fill_crop.origin_x),
+        f64::from(fill_crop.origin_y),
+        settings,
+    )?;
+    let mut local = settings.clone();
+    let (length_override, diameter_override) = generic_tolerance_overrides(dimensions, tolerances);
+    if let Some(mm) = length_override {
+        local.length_tolerance_mm = mm;
+    }
+    if let Some(mm) = diameter_override {
+        local.diameter_tolerance_mm = mm;
+    }
+    generic_from_sam_hit(
+        hit,
+        &fill_crop,
+        mm_per_px,
+        &expected_from(method, kind, dimensions),
+        &local,
+    )
+}
+
+fn generic_from_sam_hit(
+    hit: CaliperHit,
+    fill_crop: &crate::sam::SamMaskCrop,
+    mm_per_px: f64,
+    expected: &ExpectedSize,
+    settings: &MetrologySettings,
+) -> Option<MetrologyResult> {
+    let length_mm = hit.length_px * mm_per_px;
+    let diameter_mm = hit.diameter_px * mm_per_px;
+    if !length_mm.is_finite() || !diameter_mm.is_finite() {
+        return None;
+    }
+    let mut result = judge(
+        length_mm,
+        diameter_mm,
+        expected,
+        settings.length_tolerance_mm,
+        settings.diameter_tolerance_mm,
+    );
+    let axes = axes_of(hit.rect)?;
+    let length_line = fit_axis_inside_mask(
+        &fill_crop.mask,
+        fill_crop.width,
+        fill_crop.height,
+        axes.long,
+        axes.short,
+        axes.short_px,
+    )
+    .unwrap_or(axes.long);
+    let diameter_line = fit_axis_inside_mask(
+        &fill_crop.mask,
+        fill_crop.width,
+        fill_crop.height,
+        axes.short,
+        axes.long,
+        axes.long_px,
+    )
+    .unwrap_or(axes.short);
+    let origin_x = f64::from(fill_crop.origin_x);
+    let origin_y = f64::from(fill_crop.origin_y);
+    if let Some(span) = make_span(
+        "length",
+        &format!("{} mm", one_decimal(result.length_mm)),
+        (
+            length_line[0],
+            length_line[1],
+            length_line[2],
+            length_line[3],
+        ),
+        origin_x,
+        origin_y,
+    ) {
+        result.spans.push(span);
+    }
+    if let Some(span) = make_span(
+        "diameter",
+        &format!("Ø {} mm", one_decimal(result.diameter_mm)),
+        (
+            diameter_line[0],
+            diameter_line[1],
+            diameter_line[2],
+            diameter_line[3],
+        ),
+        origin_x,
+        origin_y,
+    ) {
+        result.spans.push(span);
+    }
+    Some(result)
 }
 
 pub(crate) fn measure_rgb(
@@ -736,8 +1085,14 @@ fn bolt_gauges(
     rules: &crate::part_size::MeasurementRules,
 ) -> Option<Vec<Gauge>> {
     let mask = part_mask(rgb, width, height, settings).ok()?;
-    let stations = width_profile(&mask, width, height, axes);
-    let split = bolt_split(&stations, axes)?;
+    bolt_gauges_from_mask(&mask, width, height, axes, pairs, rules)
+}
+
+fn bolt_split_into_gauges(
+    split: BoltSplit,
+    pairs: &[(String, f64)],
+    rules: &crate::part_size::MeasurementRules,
+) -> Vec<Gauge> {
     let length = rule_or(
         rules.length,
         pairs,
@@ -765,7 +1120,7 @@ fn bolt_gauges(
             "dia",
         ],
     );
-    Some(vec![
+    vec![
         Gauge {
             kind: "length_under_head",
             px: split.under_px,
@@ -782,7 +1137,33 @@ fn bolt_gauges(
             ignored: false,
             line: split.diameter_line,
         },
-    ])
+    ]
+}
+
+fn bolt_gauges_from_mask(
+    mask: &[u8],
+    width: i32,
+    height: i32,
+    axes: &Axes,
+    pairs: &[(String, f64)],
+    rules: &crate::part_size::MeasurementRules,
+) -> Option<Vec<Gauge>> {
+    let stations = width_profile(mask, width, height, axes);
+    let split = bolt_split(&stations, axes)?;
+    Some(bolt_split_into_gauges(split, pairs, rules))
+}
+
+fn sam_bolt_gauges_from_mask(
+    mask: &[u8],
+    width: i32,
+    height: i32,
+    axes: &Axes,
+    pairs: &[(String, f64)],
+    rules: &crate::part_size::MeasurementRules,
+) -> Option<Vec<Gauge>> {
+    let stations = width_profile(mask, width, height, axes);
+    let split = sam_bolt_split(&stations, axes).or_else(|| sam_shank_fallback(&stations, axes))?;
+    Some(bolt_split_into_gauges(split, pairs, rules))
 }
 
 struct Station {
@@ -931,6 +1312,126 @@ fn bolt_split(stations: &[Station], axes: &Axes) -> Option<BoltSplit> {
     })
 }
 
+fn build_bolt_split(
+    axes: &Axes,
+    t_near: f64,
+    t_far: f64,
+    offset: f64,
+    thread_px: f64,
+    under_px: f64,
+) -> Option<BoltSplit> {
+    if thread_px < 1.0 || under_px < 1.0 {
+        return None;
+    }
+    let length_line = [
+        point_on(axes, t_near, offset).0,
+        point_on(axes, t_near, offset).1,
+        point_on(axes, t_far, offset).0,
+        point_on(axes, t_far, offset).1,
+    ];
+    let mid_t = (t_near + t_far) * 0.5;
+    let center = point_on(axes, mid_t, offset);
+    let short_len = line_len(axes.short);
+    if short_len < 1e-6 {
+        return None;
+    }
+    let unit_x = (axes.short[2] - axes.short[0]) / short_len;
+    let unit_y = (axes.short[3] - axes.short[1]) / short_len;
+    let half = thread_px * 0.5;
+    let diameter_line = [
+        center.0 - unit_x * half,
+        center.1 - unit_y * half,
+        center.0 + unit_x * half,
+        center.1 + unit_y * half,
+    ];
+    Some(BoltSplit {
+        under_px,
+        thread_px,
+        length_line,
+        diameter_line,
+    })
+}
+
+fn sam_bolt_split(stations: &[Station], axes: &Axes) -> Option<BoltSplit> {
+    let active: Vec<&Station> = stations.iter().filter(|item| item.width > 2.0).collect();
+    if active.len() < 8 {
+        return None;
+    }
+    let mut widths: Vec<f64> = active.iter().map(|item| item.width).collect();
+    widths.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+    let narrow = widths[widths.len() * 30 / 100];
+    let wide = widths[(widths.len() * 95 / 100).min(widths.len() - 1)];
+    if !(narrow > 1.0 && wide >= narrow * 1.25) {
+        return None;
+    }
+    let cut = (narrow + (wide - narrow) * 0.45).max(narrow * 1.18);
+    let from_start = mean_side(&active, true) >= mean_side(&active, false);
+    let boundary = head_boundary(&active, cut, from_start)?;
+    let start_t = active.first()?.t;
+    let end_t = active.last()?.t;
+    let span = (end_t - start_t).abs();
+    if span < 1e-6 {
+        return None;
+    }
+    let boundary_t = active[boundary].t;
+    let head_span = if from_start {
+        boundary_t - start_t
+    } else {
+        end_t - boundary_t
+    };
+    let fraction = head_span / span;
+    if !(0.04..=0.55).contains(&fraction) {
+        return None;
+    }
+    let mut shank_widths = Vec::new();
+    let mut shank_offsets = Vec::new();
+    for (index, station) in active.iter().enumerate() {
+        let on_shank = if from_start {
+            index > boundary
+        } else {
+            index < boundary
+        };
+        if on_shank {
+            shank_widths.push(station.width);
+            shank_offsets.push(station.offset);
+        }
+    }
+    if shank_widths.is_empty() {
+        return None;
+    }
+    shank_widths
+        .sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+    shank_offsets
+        .sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+    let thread_px = shank_widths[shank_widths.len() / 2];
+    let offset = shank_offsets[shank_offsets.len() / 2];
+    let under_px = axes.long_px * (span - head_span) / span;
+    let (t_near, t_far) = if from_start {
+        (boundary_t, end_t)
+    } else {
+        (start_t, boundary_t)
+    };
+    build_bolt_split(axes, t_near, t_far, offset, thread_px, under_px)
+}
+
+fn sam_shank_fallback(stations: &[Station], axes: &Axes) -> Option<BoltSplit> {
+    let active: Vec<&Station> = stations.iter().filter(|item| item.width > 2.0).collect();
+    if active.len() < 8 {
+        return None;
+    }
+    let lo = active.len() / 5;
+    let hi = (active.len() * 4 / 5).max(lo + 1).min(active.len());
+    let mut widths: Vec<f64> = active[lo..hi].iter().map(|item| item.width).collect();
+    let mut offsets: Vec<f64> = active[lo..hi].iter().map(|item| item.offset).collect();
+    widths.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+    offsets.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+    let thread_px = widths[widths.len() / 2];
+    let offset = offsets[offsets.len() / 2];
+    let t_near = active.first()?.t;
+    let t_far = active.last()?.t;
+    build_bolt_split(axes, t_near, t_far, offset, thread_px, axes.long_px)
+}
+
 fn mean_side(stations: &[&Station], from_start: bool) -> f64 {
     let count = ((stations.len() as f64) * 0.18).ceil().max(1.0) as usize;
     let count = count.min(stations.len());
@@ -1003,8 +1504,19 @@ fn washer_gauges(
     rules: &crate::part_size::MeasurementRules,
 ) -> Option<Vec<Gauge>> {
     let mask = part_mask(rgb, width, height, settings).ok()?;
-    let long = scan_axis(&mask, width, height, axes.long)?;
-    let short = scan_axis(&mask, width, height, axes.short)?;
+    washer_gauges_from_mask(&mask, width, height, axes, pairs, rules)
+}
+
+fn washer_gauges_from_mask(
+    mask: &[u8],
+    width: i32,
+    height: i32,
+    axes: &Axes,
+    pairs: &[(String, f64)],
+    rules: &crate::part_size::MeasurementRules,
+) -> Option<Vec<Gauge>> {
+    let long = scan_axis(mask, width, height, axes.long)?;
+    let short = scan_axis(mask, width, height, axes.short)?;
     let aspect = axes.long_px / axes.short_px.max(1.0);
     let (od_px, id_px, thickness_px) = if aspect < 1.35 {
         let od = (long.outer + short.outer) * 0.5;
@@ -1641,6 +2153,207 @@ struct CaliperHit {
     rect: RotatedRect,
 }
 
+fn caliper_from_outline(
+    outline: &[[f64; 2]],
+    origin_x: f64,
+    origin_y: f64,
+    settings: &MetrologySettings,
+) -> Option<CaliperHit> {
+    if outline.len() < 3 {
+        return None;
+    }
+    let mut contour: Vector<Point2f> = Vector::with_capacity(outline.len());
+    for &[x, y] in outline {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        contour.push(Point2f::new((x - origin_x) as f32, (y - origin_y) as f32));
+    }
+    let area = opencv::imgproc::contour_area(&contour, false).ok()?.abs();
+    if area < settings.min_contour_area_px {
+        return None;
+    }
+    let rect = opencv::imgproc::min_area_rect(&contour).ok()?;
+    let (side_a, side_b) = rect_sides(&rect).ok()?;
+    if side_a < 1.0 || side_b < 1.0 {
+        return None;
+    }
+    Some(CaliperHit {
+        length_px: side_a.max(side_b),
+        diameter_px: side_a.min(side_b),
+        rect,
+    })
+}
+
+fn rasterize_outline_crop(
+    outline: &[[f64; 2]],
+    frame_w: u32,
+    frame_h: u32,
+) -> Option<crate::sam::SamMaskCrop> {
+    if outline.len() < 3 || frame_w == 0 || frame_h == 0 {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &[x, y] in outline {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    let fw = frame_w as i32;
+    let fh = frame_h as i32;
+    let origin_x = (min_x.floor() as i32 - 2).clamp(0, fw);
+    let origin_y = (min_y.floor() as i32 - 2).clamp(0, fh);
+    let end_x = (max_x.ceil() as i32 + 2).clamp(0, fw);
+    let end_y = (max_y.ceil() as i32 + 2).clamp(0, fh);
+    let width = end_x - origin_x;
+    let height = end_y - origin_y;
+    if width < 2 || height < 2 {
+        return None;
+    }
+    let mut poly: Vector<Point> = Vector::with_capacity(outline.len());
+    for &[x, y] in outline {
+        poly.push(Point::new(
+            (x - f64::from(origin_x)).round() as i32,
+            (y - f64::from(origin_y)).round() as i32,
+        ));
+    }
+    let mut polys: Vector<Vector<Point>> = Vector::new();
+    polys.push(poly);
+    let mut canvas = Mat::zeros(height, width, opencv::core::CV_8UC1)
+        .ok()?
+        .to_mat()
+        .ok()?;
+    opencv::imgproc::fill_poly(
+        &mut canvas,
+        &polys,
+        Scalar::all(255.0),
+        opencv::imgproc::LINE_8,
+        0,
+        Point::new(0, 0),
+    )
+    .ok()?;
+    let mask = mask_bytes(&canvas).ok()?;
+    Some(crate::sam::SamMaskCrop {
+        origin_x,
+        origin_y,
+        width,
+        height,
+        mask,
+    })
+}
+
+fn clip_line_to_mask(
+    mask: &[u8],
+    width: i32,
+    height: i32,
+    line: [f64; 4],
+    bridge_holes: bool,
+) -> Option<[f64; 4]> {
+    let len = line_len(line);
+    if !len.is_finite() || len < 1.0 || width < 1 || height < 1 {
+        return None;
+    }
+    let steps = (len.round() as usize).clamp(4, 600);
+    let dx = line[2] - line[0];
+    let dy = line[3] - line[1];
+    if bridge_holes {
+        let mut first: Option<(f64, f64)> = None;
+        let mut last: Option<(f64, f64)> = None;
+        for step in 0..=steps {
+            let t = step as f64 / steps as f64;
+            let x = line[0] + dx * t;
+            let y = line[1] + dy * t;
+            if mask_on(mask, width, height, x, y) {
+                if first.is_none() {
+                    first = Some((x, y));
+                }
+                last = Some((x, y));
+            }
+        }
+        let (a, b) = (first?, last?);
+        let seg = [a.0, a.1, b.0, b.1];
+        return (line_len(seg) >= 1.0).then_some(seg);
+    }
+    let mut best: Option<(f64, [f64; 4])> = None;
+    let mut run_start: Option<(f64, f64)> = None;
+    let mut run_prev = (0.0, 0.0);
+    for step in 0..=steps {
+        let t = step as f64 / steps as f64;
+        let x = line[0] + dx * t;
+        let y = line[1] + dy * t;
+        if mask_on(mask, width, height, x, y) {
+            if run_start.is_none() {
+                run_start = Some((x, y));
+            }
+            run_prev = (x, y);
+        } else if let Some(start) = run_start.take() {
+            let seg = [start.0, start.1, run_prev.0, run_prev.1];
+            let seg_len = line_len(seg);
+            if seg_len >= 1.0 && best.as_ref().is_none_or(|(have, _)| seg_len > *have) {
+                best = Some((seg_len, seg));
+            }
+        }
+    }
+    if let Some(start) = run_start {
+        let seg = [start.0, start.1, run_prev.0, run_prev.1];
+        let seg_len = line_len(seg);
+        if seg_len >= 1.0 && best.as_ref().is_none_or(|(have, _)| seg_len > *have) {
+            best = Some((seg_len, seg));
+        }
+    }
+    best.map(|(_, seg)| seg)
+}
+
+fn fit_axis_inside_mask(
+    mask: &[u8],
+    width: i32,
+    height: i32,
+    axis: [f64; 4],
+    perp: [f64; 4],
+    perp_span: f64,
+) -> Option<[f64; 4]> {
+    let perp_len = line_len(perp);
+    if !perp_len.is_finite() || perp_len < 1e-6 || !perp_span.is_finite() || perp_span < 1.0 {
+        return clip_line_to_mask(mask, width, height, axis, false);
+    }
+    let ux = (perp[2] - perp[0]) / perp_len;
+    let uy = (perp[3] - perp[1]) / perp_len;
+    let half = perp_span * 0.5;
+    let n_half = (half.ceil() as usize).clamp(1, 120);
+    let mut best: Option<(f64, f64, [f64; 4])> = None;
+    for k in -(n_half as isize)..=(n_half as isize) {
+        let d = half * (k as f64) / (n_half as f64);
+        let shifted = [
+            axis[0] + ux * d,
+            axis[1] + uy * d,
+            axis[2] + ux * d,
+            axis[3] + uy * d,
+        ];
+        let Some(clipped) = clip_line_to_mask(mask, width, height, shifted, false) else {
+            continue;
+        };
+        let seg_len = line_len(clipped);
+        let replace = match best {
+            None => true,
+            Some((best_len, best_d, _)) => {
+                seg_len > best_len + 1.5
+                    || ((seg_len - best_len).abs() <= 1.5 && d.abs() < best_d.abs())
+            }
+        };
+        if replace {
+            best = Some((seg_len, d, clipped));
+        }
+    }
+    best.map(|(_, _, seg)| seg)
+}
+
 fn caliper(
     rgb: &[u8],
     width: i32,
@@ -1890,6 +2603,9 @@ mod tests {
             min_contour_area_px: 200.0,
             length_tolerance_mm: 0.5,
             diameter_tolerance_mm: 0.5,
+            use_sam: true,
+            sam_mask_threshold: 0.0,
+            sam_contour_epsilon: 0.004,
         }
     }
 
@@ -2050,6 +2766,8 @@ mod tests {
             matched: true,
             ic: "FAST-1".to_string(),
             class_id: 0,
+            sam_outline: None,
+            sam_mask: None,
         }];
         let skipped = measure_boxes(Some(&document), &[0, 0, 0], 1, 1, &boxes);
         assert!(skipped.iter().all(|item| item.is_none()));
@@ -2062,12 +2780,16 @@ mod tests {
                 matched: false,
                 ic: String::new(),
                 class_id: 0,
+                sam_outline: None,
+                sam_mask: None,
             },
             BoxMeasure {
                 bbox: [10, 10, 40, 40],
                 matched: false,
                 ic: "unknown".to_string(),
                 class_id: 0,
+                sam_outline: None,
+                sam_mask: None,
             },
         ];
         let results = measure_boxes(Some(&on), &[0, 0, 0], 1, 1, &mixed);
@@ -2232,12 +2954,16 @@ mod tests {
                 matched: false,
                 ic: String::new(),
                 class_id: 0,
+                sam_outline: None,
+                sam_mask: None,
             },
             BoxMeasure {
                 bbox: [40, 50, 140, 80],
                 matched: true,
                 ic: "NOT-IN-CATALOGUE".to_string(),
                 class_id: 0,
+                sam_outline: None,
+                sam_mask: None,
             },
         ];
         let results = measure_boxes(Some(&document), &rgb, width, height, &boxes);
@@ -2257,6 +2983,8 @@ mod tests {
             matched: true,
             ic: "FAST-00124".to_string(),
             class_id: 0,
+            sam_outline: None,
+            sam_mask: None,
         }];
         let enabled = json!({ "metrology": { "enabled": true }, "camera": { "index": 0 } });
         let (results, lines) = measure_report(Some(&enabled), &rgb, width, height, &boxes);
@@ -2474,6 +3202,8 @@ mod tests {
             matched: true,
             ic: "LABEL".to_string(),
             class_id: 3,
+            sam_outline: None,
+            sam_mask: None,
         }];
         let skipped = measure_boxes(Some(&document), &rgb, width, height, &label);
         assert!(skipped[0].is_none());
@@ -2482,6 +3212,8 @@ mod tests {
             matched: true,
             ic: "NOT-IN-CATALOGUE".to_string(),
             class_id: 0,
+            sam_outline: None,
+            sam_mask: None,
         }];
         let measured = measure_boxes(Some(&document), &rgb, width, height, &part);
         assert!(measured[0].is_some());
@@ -2641,5 +3373,524 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).to_string(), *value))
             .collect()
+    }
+
+    #[test]
+    fn parse_settings_reads_and_clamps_sam_options() {
+        let defaults = settings_from(Some(&json!({ "enabled": true })));
+        assert!(defaults.use_sam);
+        assert_eq!(defaults.sam_mask_threshold, 0.0);
+        assert_eq!(defaults.sam_contour_epsilon, 0.004);
+
+        let custom = settings_from(Some(&json!({
+            "metrology": {
+                "enabled": true,
+                "useSam": false,
+                "samMaskThreshold": 25.0,
+                "samContourEpsilon": -0.5
+            }
+        })));
+        assert!(!custom.use_sam);
+        assert_eq!(custom.sam_mask_threshold, 10.0);
+        assert_eq!(custom.sam_contour_epsilon, 0.0);
+    }
+
+    #[test]
+    fn sam_contour_measures_tighter_than_cluttered_yolo_box_and_keeps_per_ic_tolerances() {
+        let width = 240_u32;
+        let height = 160_u32;
+        // True part is 100x30 at (70..170, 65..95); YOLO box (40..200, 40..120) also contains
+        // touching bright clutter on the left so Otsu on the whole crop inflates the measured box.
+        let mut rgb = white_on_black(width, height, 70, 65, 100, 30);
+        for row in 65..95 {
+            for col in 42..72 {
+                let idx = ((row * width + col) * 3) as usize;
+                rgb[idx] = 255;
+                rgb[idx + 1] = 255;
+                rgb[idx + 2] = 255;
+            }
+        }
+        let sam_poly = vec![
+            [70.0, 65.0],
+            [170.0, 65.0],
+            [170.0, 95.0],
+            [70.0, 95.0],
+        ];
+        let mut doc = json!({
+            "metrology": {
+                "enabled": true,
+                "useSam": true,
+                "marginPercent": 5,
+                "thresholdMode": "otsu",
+                "minContourAreaPx": 200,
+                "lengthToleranceMm": 10.0,
+                "diameterToleranceMm": 10.0
+            },
+            "camera": {
+                "index": 0,
+                "scale": { "mmPerPx": 0.1, "width": width, "height": height }
+            }
+        });
+        let item_sam = BoxMeasure {
+            bbox: [40, 40, 200, 120],
+            matched: true,
+            ic: "NOT-IN-CATALOGUE".to_string(),
+            class_id: 0,
+            sam_outline: Some(sam_poly),
+            sam_mask: None,
+        };
+        let sam_measured = measure_boxes(Some(&doc), &rgb, width, height, &[item_sam.clone()])[0]
+            .clone()
+            .expect("sam measured");
+        assert!((sam_measured.length_mm - 10.0).abs() < 0.3, "{sam_measured:?}");
+        assert!((sam_measured.diameter_mm - 3.0).abs() < 0.3, "{sam_measured:?}");
+
+        // With useSam = false, it falls back to the cluttered YOLO box crop.
+        doc["metrology"]["useSam"] = json!(false);
+        let fallback = measure_boxes(Some(&doc), &rgb, width, height, &[item_sam])[0]
+            .clone()
+            .expect("yolo fallback");
+        assert!(fallback.length_mm > 12.0, "expected cluttered fallback > 12mm, got {:?}", fallback);
+
+        // Per-IC tolerance override stays in force on the SAM contour path even when global tolerance is 10mm.
+        let expected = ExpectedSize {
+            length_mm: Some(12.0),
+            diameter_mm: Some(3.0),
+            description: "M3x12".to_string(),
+        };
+        let mut settings = settings_from(Some(&doc));
+        settings.use_sam = true;
+        settings.length_tolerance_mm = 0.5; // simulating per-IC override tighter than global 10mm
+        let hit = caliper_from_outline(&[[70.0, 65.0], [170.0, 65.0], [170.0, 95.0], [70.0, 95.0]], 0.0, 0.0, &settings)
+            .expect("sam hit");
+        let judged = generic_from_hit(hit, 0.0, 0.0, 0.1, &expected, &settings).expect("judged");
+        assert_eq!(judged.status, MetrologyStatus::DimensionMismatch);
+    }
+
+    #[test]
+    fn sam_bolt_and_washer_measure_from_sam_mask_with_per_ic_tolerances() {
+        // Washer outer 80x80 (8.0 mm OD) with inner hole 40x40 (4.0 mm ID) inside SamMaskCrop.
+        let crop_w = 84_i32;
+        let crop_h = 84_i32;
+        let mut mask = vec![0u8; (crop_w * crop_h) as usize];
+        for r in 2..82 {
+            for c in 2..82 {
+                let dx = c - 42;
+                let dy = r - 42;
+                let d2 = dx * dx + dy * dy;
+                if d2 <= 40 * 40 && d2 >= 20 * 20 {
+                    mask[(r * crop_w + c) as usize] = 1;
+                }
+            }
+        }
+        let sam_crop = crate::sam::SamMaskCrop {
+            origin_x: 100,
+            origin_y: 100,
+            width: crop_w,
+            height: crop_h,
+            mask,
+        };
+        let outline = vec![
+            [102.0, 142.0],
+            [142.0, 102.0],
+            [182.0, 142.0],
+            [142.0, 182.0],
+        ];
+        let mut settings = sample_settings(ThresholdMode::Otsu);
+        settings.length_tolerance_mm = 5.0;
+        settings.diameter_tolerance_mm = 5.0;
+        let dims = json!({ "odMm": 12.0, "idMm": 4.0 });
+        let tol = tolerances_from(&[("odmm", 0.5)]);
+        let res = measure_method_from_sam(
+            Some(&outline),
+            Some(&sam_crop),
+            400,
+            400,
+            &settings,
+            0.1,
+            &dims,
+            "washer",
+            "washer",
+            &tol,
+        )
+        .expect("washer sam result");
+        // Global diameter tolerance is 5.0mm, but per-IC odmm=0.5mm rejects 8.0mm vs expected 12.0mm.
+        assert_eq!(res.status, MetrologyStatus::DimensionMismatch, "{res:?}");
+        assert!(res.spans.iter().any(|s| s.kind == "outer_diameter"));
+        assert!(res.spans.iter().any(|s| s.kind == "inner_diameter"));
+    }
+
+    #[test]
+    fn sam_contour_below_min_area_falls_back_to_yolo_box() {
+        let width = 220_u32;
+        let height = 140_u32;
+        let rgb = white_on_black(width, height, 40, 50, 100, 30);
+        let doc = json!({
+            "metrology": {
+                "enabled": true,
+                "useSam": true,
+                "minContourAreaPx": 200
+            },
+            "camera": {
+                "index": 0,
+                "scale": { "mmPerPx": 0.1, "width": width, "height": height }
+            }
+        });
+        let tiny_sam = BoxMeasure {
+            bbox: [40, 50, 140, 80],
+            matched: true,
+            ic: "NOT-IN-CATALOGUE".to_string(),
+            class_id: 0,
+            sam_outline: Some(vec![[40.0, 50.0], [45.0, 50.0], [45.0, 55.0], [40.0, 55.0]]),
+            sam_mask: None,
+        };
+        let res = measure_boxes(Some(&doc), &rgb, width, height, &[tiny_sam])[0]
+            .clone()
+            .expect("fallback from tiny sam contour");
+        assert!((res.length_mm - 10.0).abs() < 0.3, "{res:?}");
+    }
+
+    fn assert_spans_inside_outline(result: &MetrologyResult, outline: &[[f64; 2]]) {
+        assert!(!result.spans.is_empty(), "expected spans on {result:?}");
+        let mut contour: Vector<Point2f> = Vector::with_capacity(outline.len());
+        for &[x, y] in outline {
+            contour.push(Point2f::new(x as f32, y as f32));
+        }
+        for span in &result.spans {
+            let mid_x = (span.x1 + span.x2) * 0.5;
+            let mid_y = (span.y1 + span.y2) * 0.5;
+            for (label, px, py) in [
+                ("start", span.x1, span.y1),
+                ("mid", mid_x, mid_y),
+                ("end", span.x2, span.y2),
+            ] {
+                let dist = opencv::imgproc::point_polygon_test(
+                    &contour,
+                    Point2f::new(px as f32, py as f32),
+                    true,
+                )
+                .expect("point_polygon_test");
+                assert!(
+                    dist >= -1.5,
+                    "span {} {label} ({px:.1}, {py:.1}) fell outside SAM contour (dist={dist:.2})",
+                    span.kind
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sam_l_shaped_hinge_plate_calipers_stay_inside_contour() {
+        let l_outline = vec![
+            [100.0, 100.0],
+            [260.0, 100.0],
+            [260.0, 140.0],
+            [140.0, 140.0],
+            [140.0, 260.0],
+            [100.0, 260.0],
+        ];
+        let doc = json!({
+            "metrology": {
+                "enabled": true,
+                "useSam": true,
+                "minContourAreaPx": 200
+            },
+            "camera": {
+                "index": 0,
+                "scale": { "mmPerPx": 0.1, "width": 400, "height": 400 }
+            }
+        });
+        let item = BoxMeasure {
+            bbox: [90, 90, 270, 270],
+            matched: true,
+            ic: "HINGE-L".to_string(),
+            class_id: 0,
+            sam_outline: Some(l_outline.clone()),
+            sam_mask: None,
+        };
+        let res = measure_boxes(Some(&doc), &[0u8; 400 * 400 * 3], 400, 400, &[item])[0]
+            .clone()
+            .expect("hinge plate SAM result");
+        assert_spans_inside_outline(&res, &l_outline);
+    }
+
+    #[test]
+    fn sam_bolt_calipers_stay_inside_contour_for_bolt_and_generic() {
+        // Horizontal bolt: head x=60..90 (y=75..125, h=50), shank x=90..240 (y=90..110, h=20).
+        let bolt_outline = vec![
+            [60.0, 75.0],
+            [90.0, 75.0],
+            [90.0, 90.0],
+            [240.0, 90.0],
+            [240.0, 110.0],
+            [90.0, 110.0],
+            [90.0, 125.0],
+            [60.0, 125.0],
+        ];
+        let settings = sample_settings(ThresholdMode::Otsu);
+        // Method = "bolt"
+        let bolt_dims = json!({ "lengthUnderHeadMm": 15.0, "threadMm": 2.0 });
+        let bolt_res = measure_method_from_sam(
+            Some(&bolt_outline),
+            None,
+            320,
+            200,
+            &settings,
+            0.1,
+            &bolt_dims,
+            "bolt",
+            "bolt",
+            &HashMap::new(),
+        )
+        .expect("bolt method SAM result");
+        assert_spans_inside_outline(&bolt_res, &bolt_outline);
+
+        // Generic fallback (e.g. bolt with no method / custom)
+        let doc = json!({
+            "metrology": {
+                "enabled": true,
+                "useSam": true,
+                "minContourAreaPx": 200
+            },
+            "camera": {
+                "index": 0,
+                "scale": { "mmPerPx": 0.1, "width": 320, "height": 200 }
+            }
+        });
+        let item = BoxMeasure {
+            bbox: [55, 70, 245, 130],
+            matched: true,
+            ic: "BOLT-GENERIC".to_string(),
+            class_id: 0,
+            sam_outline: Some(bolt_outline.clone()),
+            sam_mask: None,
+        };
+        let generic_res = measure_boxes(Some(&doc), &[0u8; 320 * 200 * 3], 320, 200, &[item])[0]
+            .clone()
+            .expect("bolt generic SAM result");
+        assert_spans_inside_outline(&generic_res, &bolt_outline);
+    }
+
+    #[test]
+    fn sam_method_for_uses_catalogue_rules_and_kind() {
+        let bolt_rule = crate::part_size::measurement_rules(&json!({
+            "diameter_rule": "thread",
+            "length_rule": "length_mm"
+        }));
+        assert_eq!(sam_method_for("", "", &bolt_rule), "bolt");
+        assert_eq!(sam_method_for("custom", "", &bolt_rule), "bolt");
+
+        let empty_rules = crate::part_size::measurement_rules(&json!({}));
+        assert_eq!(sam_method_for("", "bolt", &empty_rules), "bolt");
+        assert_eq!(sam_method_for("", "Hex Bolt", &empty_rules), "bolt");
+        assert_eq!(sam_method_for("", "nut", &empty_rules), "nut");
+
+        let nut_rule = crate::part_size::measurement_rules(&json!({
+            "diameter_rule": "af_mm",
+            "length_rule": "height_mm"
+        }));
+        assert_eq!(sam_method_for("", "", &nut_rule), "nut");
+
+        let washer_rule = crate::part_size::measurement_rules(&json!({
+            "diameter_rule": "od_mm",
+            "length_rule": "thickness_mm"
+        }));
+        assert_eq!(sam_method_for("", "", &washer_rule), "washer");
+        assert_eq!(sam_method_for("", "hinge_plate", &empty_rules), "");
+    }
+
+    #[test]
+    fn sam_m8x25_bolt_reports_shank_diameter_and_under_head_length() {
+        // 0.1 mm/px -> M8x25 hex bolt: 13 mm head (130 px wide, 50 px long) + 8 mm shank (80 px wide, 250 px long).
+        let settings = sample_settings(ThresholdMode::Otsu);
+        let bolt_25 = vec![
+            [20.0, 20.0],
+            [70.0, 20.0],
+            [70.0, 45.0],
+            [320.0, 45.0],
+            [320.0, 125.0],
+            [70.0, 125.0],
+            [70.0, 150.0],
+            [20.0, 150.0],
+        ];
+        let dims_25 = json!({
+            "diameter_rule": "thread",
+            "length_rule": "length_mm",
+            "threadMm": 8.0,
+            "lengthMm": 25.0
+        });
+        let rules_25 = crate::part_size::measurement_rules(&dims_25);
+        let resolved_method = sam_method_for("", "bolt", &rules_25);
+        assert_eq!(resolved_method, "bolt");
+
+        let res_25 = measure_method_from_sam(
+            Some(&bolt_25),
+            None,
+            400,
+            200,
+            &settings,
+            0.1,
+            &dims_25,
+            resolved_method,
+            "bolt",
+            &HashMap::new(),
+        )
+        .expect("M8x25 SAM result");
+        assert_eq!(res_25.status, MetrologyStatus::Pass);
+        assert!(
+            (res_25.diameter_mm - 8.0).abs() < 0.8,
+            "expected shank diameter ~8 mm (not 13 mm head), got {}",
+            res_25.diameter_mm
+        );
+        assert!(
+            (res_25.length_mm - 25.0).abs() < 1.2,
+            "expected under-head length ~25 mm (not 30 mm overall), got {}",
+            res_25.length_mm
+        );
+        assert_spans_inside_outline(&res_25, &bolt_25);
+
+        // Long bolt M8x50: head 5 mm (50 px) + shank 50 mm (500 px) -> head is ~9% of total length.
+        let bolt_50 = vec![
+            [20.0, 20.0],
+            [70.0, 20.0],
+            [70.0, 45.0],
+            [570.0, 45.0],
+            [570.0, 125.0],
+            [70.0, 125.0],
+            [70.0, 150.0],
+            [20.0, 150.0],
+        ];
+        let dims_50 = json!({
+            "diameter_rule": "thread",
+            "length_rule": "length_mm",
+            "threadMm": 8.0,
+            "lengthMm": 50.0
+        });
+        let res_50 = measure_method_from_sam(
+            Some(&bolt_50),
+            None,
+            640,
+            200,
+            &settings,
+            0.1,
+            &dims_50,
+            "bolt",
+            "bolt",
+            &HashMap::new(),
+        )
+        .expect("M8x50 SAM result");
+        assert_eq!(res_50.status, MetrologyStatus::Pass);
+        assert!(
+            (res_50.diameter_mm - 8.0).abs() < 0.8,
+            "expected M8x50 shank diameter ~8 mm, got {}",
+            res_50.diameter_mm
+        );
+        assert!(
+            (res_50.length_mm - 50.0).abs() < 1.5,
+            "expected M8x50 under-head length ~50 mm, got {}",
+            res_50.length_mm
+        );
+
+        // Per-IC tolerance override on threadmm fails when actual shank (8 mm) differs from expected (10 mm).
+        let wrong_dims = json!({
+            "diameter_rule": "thread",
+            "length_rule": "length_mm",
+            "threadMm": 10.0,
+            "lengthMm": 25.0
+        });
+        let mut tolerances = HashMap::new();
+        tolerances.insert("threadmm".to_string(), 0.5);
+        let fail_res = measure_method_from_sam(
+            Some(&bolt_25),
+            None,
+            400,
+            200,
+            &settings,
+            0.1,
+            &wrong_dims,
+            "bolt",
+            "bolt",
+            &tolerances,
+        )
+        .expect("M8 vs M10 SAM result");
+        assert_eq!(fail_res.status, MetrologyStatus::DimensionMismatch);
+    }
+
+    #[test]
+    fn sam_headless_bolt_reports_shank_diameter_and_overall_length() {
+        let settings = sample_settings(ThresholdMode::Otsu);
+        let stud_outline = vec![
+            [30.0, 60.0],
+            [280.0, 60.0],
+            [280.0, 140.0],
+            [30.0, 140.0],
+        ];
+        let dims = json!({
+            "diameter_rule": "thread",
+            "length_rule": "length_mm",
+            "threadMm": 8.0,
+            "lengthMm": 25.0
+        });
+        let res = measure_method_from_sam(
+            Some(&stud_outline),
+            None,
+            340,
+            200,
+            &settings,
+            0.1,
+            &dims,
+            "bolt",
+            "bolt",
+            &HashMap::new(),
+        )
+        .expect("headless bolt SAM result");
+        assert_eq!(res.status, MetrologyStatus::Pass);
+        assert!((res.diameter_mm - 8.0).abs() < 0.8);
+        assert!((res.length_mm - 25.0).abs() < 1.0);
+        assert_spans_inside_outline(&res, &stud_outline);
+    }
+
+    #[test]
+    fn sam_nut_with_af_rule_measures_across_flats() {
+        let settings = sample_settings(ThresholdMode::Otsu);
+        // 0.1 mm/px -> 13 mm x 13 mm across-flats nut proxy outline (130 x 130 px).
+        let nut_outline = vec![
+            [50.0, 35.0],
+            [180.0, 35.0],
+            [180.0, 165.0],
+            [50.0, 165.0],
+        ];
+        let dims = json!({
+            "diameter_rule": "af_mm",
+            "afMm": 13.0
+        });
+        let rules = crate::part_size::measurement_rules(&dims);
+        let method = sam_method_for("", "", &rules);
+        assert_eq!(method, "nut");
+
+        let mut tolerances = HashMap::new();
+        tolerances.insert("afmm".to_string(), 0.4);
+        let res = measure_method_from_sam(
+            Some(&nut_outline),
+            None,
+            240,
+            200,
+            &settings,
+            0.1,
+            &dims,
+            method,
+            "nut",
+            &tolerances,
+        )
+        .expect("nut SAM result");
+        assert_eq!(res.status, MetrologyStatus::Pass);
+        assert!((res.length_mm - 13.0).abs() < 0.4);
+        let af_span = res
+            .spans
+            .iter()
+            .find(|span| span.kind == "across_flats")
+            .expect("across_flats span");
+        assert!(af_span.text.contains("13.0"));
+        assert!(!af_span.text.contains('Ø'));
     }
 }

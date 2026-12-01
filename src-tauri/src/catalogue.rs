@@ -52,7 +52,7 @@
 //! changes the existing `crops` and `embeddings` rows. Per-dimension
 //! tolerances are stored in `app_config`, not in the part rows.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -353,11 +353,13 @@ pub(crate) fn load_on_startup() {
     match load_book(&vision) {
         Ok(Some(book)) => {
             let count = book.parts.len();
+            let warnings = check_book_metrology_rules(&book);
             *lock(&CATALOGUE) = book;
             eprintln!(
                 "DINOv2 catalogue loaded: {count} parts from {}",
                 path.display()
             );
+            log_metrology_rule_warnings("load", &warnings);
         }
         Ok(None) => {}
         Err(err) => eprintln!("warning: {err} In-memory catalogue is unchanged."),
@@ -385,6 +387,8 @@ pub struct CatalogueUpdate {
     pub token: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub classes: Vec<CropClassPrompt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -419,6 +423,7 @@ impl CatalogueUpdate {
             path: path.display().to_string(),
             token: 0,
             classes: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -435,7 +440,13 @@ impl CatalogueUpdate {
             path: path.display().to_string(),
             token,
             classes,
+            warnings: Vec::new(),
         }
+    }
+
+    fn with_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.warnings = warnings;
+        self
     }
 }
 
@@ -565,7 +576,8 @@ fn install_picked_catalogue(
     };
     if !replace {
         let mut embed = embed_jpeg;
-        let count = import_tar_reporting(&bytes, &vision, false, &mut embed, &mut progress)?;
+        let (count, warnings) =
+            import_tar_reporting(&bytes, &vision, false, &mut embed, &mut progress)?;
         eprintln!(
             "DINOv2 catalogue updated: {count} parts from {}",
             path.display()
@@ -574,7 +586,8 @@ fn install_picked_catalogue(
             count,
             format!("Catalogue updated. {count} parts on this PC."),
             &path,
-        ));
+        )
+        .with_warnings(warnings));
     }
     let mut draft = inspect_replace(&bytes, &vision)?;
     let mut embed = embed_jpeg;
@@ -592,7 +605,10 @@ fn install_picked_catalogue(
     );
     if draft.prompts.is_empty() {
         clear_waiting();
-        return Ok(CatalogueUpdate::done(report.parts, report.message, &path));
+        return Ok(
+            CatalogueUpdate::done(report.parts, report.message, &path)
+                .with_warnings(report.warnings),
+        );
     }
     let classes = draft.prompts.clone();
     eprintln!(
@@ -601,13 +617,10 @@ fn install_picked_catalogue(
     );
     release_draft_jpegs(&mut draft);
     let token = store_waiting(vision, draft);
-    Ok(CatalogueUpdate::waiting(
-        report.parts,
-        report.message,
-        &path,
-        token,
-        classes,
-    ))
+    Ok(
+        CatalogueUpdate::waiting(report.parts, report.message, &path, token, classes)
+            .with_warnings(report.warnings),
+    )
 }
 
 /// Apply truncate or keep-all to a catalogue that has already been written.
@@ -1020,7 +1033,7 @@ fn import_tar_bytes(
     embed: &mut dyn FnMut(&[u8]) -> Result<Vec<f32>, String>,
 ) -> Result<usize, String> {
     let mut silent = |_: &str, _: usize, _: usize| {};
-    import_tar_reporting(bytes, vision, replace, embed, &mut silent)
+    import_tar_reporting(bytes, vision, replace, embed, &mut silent).map(|(count, _)| count)
 }
 
 fn import_tar_reporting(
@@ -1029,13 +1042,14 @@ fn import_tar_reporting(
     replace: bool,
     embed: &mut dyn FnMut(&[u8]) -> Result<Vec<f32>, String>,
     progress: &mut dyn FnMut(&str, usize, usize),
-) -> Result<usize, String> {
+) -> Result<(usize, Vec<String>), String> {
     let active = crate::dinov2::selected_model_id();
     let saved = if replace { None } else { load_book(vision)? };
     let reembed_saved = saved
         .as_ref()
         .is_some_and(|book| !model_matches(book, &active));
     let parts = resolve_tar(bytes, true)?;
+    let warnings = check_resolved_metrology_rules(&parts);
     let kept = kept_within_limit(parts)?;
     let tar_total: usize = kept.iter().map(|part| part.crops.len()).sum();
     let saved_total: usize = if reembed_saved {
@@ -1062,7 +1076,8 @@ fn import_tar_reporting(
     commit_book(vision, &built)?;
     *lock(&CATALOGUE) = built.book;
     crate::catalog::reload_installed();
-    Ok(count)
+    log_metrology_rule_warnings("import", &warnings);
+    Ok((count, warnings))
 }
 
 struct TarFile {
@@ -1222,6 +1237,9 @@ struct SourcePart {
     description: String,
     kind: String,
     measurement_method: String,
+    raw_measurement_method: String,
+    raw_length_rule: String,
+    raw_diameter_rule: String,
     dimensions: Value,
     crops: Vec<String>,
 }
@@ -1273,10 +1291,12 @@ fn source_part(map: &Map<String, Value>, enforce_crop_limit: bool) -> Result<Sou
         &field_string(map, &["type", "partType", "part_type"]),
         &format!("Type for {ic}"),
     )?;
-    let measurement_method = clean_method(&field_string(
+    let raw_measurement_method = field_string(
         map,
         &["measurementMethod", "measurement_method"],
-    ));
+    );
+    let measurement_method = clean_method(&raw_measurement_method);
+    let (raw_length_rule, raw_diameter_rule) = crate::part_size::raw_rules_from_map(map);
     let dimensions = crate::part_size::from_part(&measurement_method, &kind, map);
     if dimensions.to_string().len() > MAX_TEXT {
         return Err(format!("Dimensions for {ic} are too long."));
@@ -1287,6 +1307,9 @@ fn source_part(map: &Map<String, Value>, enforce_crop_limit: bool) -> Result<Sou
         description,
         kind,
         measurement_method,
+        raw_measurement_method,
+        raw_length_rule,
+        raw_diameter_rule,
         dimensions,
         crops,
     })
@@ -1459,6 +1482,15 @@ fn merge_parts(
             if !part.measurement_method.is_empty() {
                 existing.measurement_method = part.measurement_method;
             }
+            if !part.raw_measurement_method.is_empty() {
+                existing.raw_measurement_method = part.raw_measurement_method;
+            }
+            if !part.raw_length_rule.is_empty() {
+                existing.raw_length_rule = part.raw_length_rule;
+            }
+            if !part.raw_diameter_rule.is_empty() {
+                existing.raw_diameter_rule = part.raw_diameter_rule;
+            }
             if !part.dimensions.is_null() {
                 existing.dimensions = part.dimensions;
             }
@@ -1528,6 +1560,9 @@ struct ResolvedPart {
     description: String,
     kind: String,
     measurement_method: String,
+    raw_measurement_method: String,
+    raw_length_rule: String,
+    raw_diameter_rule: String,
     dimensions: Value,
     crops: Vec<ResolvedCrop>,
 }
@@ -1546,6 +1581,7 @@ struct KeptPart {
 struct ImportReport {
     parts: usize,
     message: String,
+    warnings: Vec<String>,
 }
 
 struct Decision {
@@ -1783,6 +1819,7 @@ fn commit_replace(
     Ok(ImportReport {
         parts: count,
         message: loaded_message(count, &notes),
+        warnings: Vec::new(),
     })
 }
 
@@ -1794,6 +1831,7 @@ fn write_full_replace(
     embed: &mut dyn FnMut(&[u8]) -> Result<Vec<f32>, String>,
     progress: &mut dyn FnMut(&str, usize, usize),
 ) -> Result<ImportReport, String> {
+    let warnings = check_resolved_metrology_rules(&draft.parts);
     let total: usize = draft.parts.iter().map(|part| part.crops.len()).sum();
     let mut done = 0usize;
     let mut kept = Vec::with_capacity(draft.parts.len());
@@ -1815,9 +1853,11 @@ fn write_full_replace(
     commit_book(vision, &built)?;
     *lock(&CATALOGUE) = built.book;
     crate::catalog::reload_installed();
+    log_metrology_rule_warnings("import", &warnings);
     Ok(ImportReport {
         parts: count,
         message: format!("Catalogue loaded {count} parts."),
+        warnings,
     })
 }
 
@@ -1926,6 +1966,7 @@ fn apply_crop_choice(
     Ok(ImportReport {
         parts: count,
         message: loaded_message(count, &notes),
+        warnings: Vec::new(),
     })
 }
 
@@ -2007,11 +2048,115 @@ fn resolve_sources(archive: &Archive, sources: Vec<SourcePart>) -> Vec<ResolvedP
             description: source.description,
             kind: source.kind,
             measurement_method: source.measurement_method,
+            raw_measurement_method: source.raw_measurement_method,
+            raw_length_rule: source.raw_length_rule,
+            raw_diameter_rule: source.raw_diameter_rule,
             dimensions: source.dimensions,
             crops,
         });
     }
     parts
+}
+
+struct RuleCheckRow<'a> {
+    ic: &'a str,
+    kind: &'a str,
+    method: &'a str,
+    raw_method: &'a str,
+    raw_length_rule: &'a str,
+    raw_diameter_rule: &'a str,
+    dimensions: &'a Value,
+}
+
+fn check_metrology_rules<'a>(rows: impl IntoIterator<Item = RuleCheckRow<'a>>) -> Vec<String> {
+    let mut seen_diameter_rules = BTreeSet::new();
+    let mut seen_length_rules = BTreeSet::new();
+    let mut seen_part_types = BTreeSet::new();
+    let mut warnings = Vec::new();
+    for row in rows {
+        let (dim_length_rule, dim_diameter_rule) = crate::part_size::raw_rules(row.dimensions);
+        let length_rule = if row.raw_length_rule.trim().is_empty() {
+            dim_length_rule
+        } else {
+            row.raw_length_rule.to_string()
+        };
+        let diameter_rule = if row.raw_diameter_rule.trim().is_empty() {
+            dim_diameter_rule
+        } else {
+            row.raw_diameter_rule.to_string()
+        };
+        if !diameter_rule.is_empty() {
+            seen_diameter_rules.insert(diameter_rule.clone());
+        }
+        if !length_rule.is_empty() {
+            seen_length_rules.insert(length_rule.clone());
+        }
+        let kind_trimmed = row.kind.trim();
+        if !kind_trimmed.is_empty() {
+            seen_part_types.insert(kind_trimmed.to_string());
+        }
+        let mut unknowns = Vec::new();
+        if !crate::part_size::is_known_rule(&diameter_rule) {
+            unknowns.push(format!("diameter_rule '{}'", diameter_rule));
+        }
+        if !crate::part_size::is_known_rule(&length_rule) {
+            unknowns.push(format!("length_rule '{}'", length_rule));
+        }
+        let raw_method = row.raw_method.trim();
+        if !raw_method.is_empty() && row.method.is_empty() {
+            unknowns.push(format!("measurement_method '{}'", raw_method));
+        }
+        let has_known_rule = (!crate::part_size::is_unset_rule(&length_rule)
+            && crate::part_size::is_known_rule(&length_rule))
+            || (!crate::part_size::is_unset_rule(&diameter_rule)
+                && crate::part_size::is_known_rule(&diameter_rule));
+        if !has_known_rule
+            && row.method.is_empty()
+            && !crate::part_size::is_known_part_type(row.kind)
+        {
+            unknowns.push(format!("type '{}'", kind_trimmed));
+        }
+        if !unknowns.is_empty() {
+            warnings.push(format!("{}: unknown {}", row.ic, unknowns.join(", ")));
+        }
+    }
+    let _ = (&seen_diameter_rules, &seen_length_rules, &seen_part_types);
+    warnings
+}
+
+fn check_resolved_metrology_rules(parts: &[ResolvedPart]) -> Vec<String> {
+    check_metrology_rules(parts.iter().map(|part| RuleCheckRow {
+        ic: &part.ic,
+        kind: &part.kind,
+        method: &part.measurement_method,
+        raw_method: &part.raw_measurement_method,
+        raw_length_rule: &part.raw_length_rule,
+        raw_diameter_rule: &part.raw_diameter_rule,
+        dimensions: &part.dimensions,
+    }))
+}
+
+fn check_book_metrology_rules(book: &Book) -> Vec<String> {
+    check_metrology_rules(book.parts.iter().map(|part| RuleCheckRow {
+        ic: &part.ic,
+        kind: &part.kind,
+        method: &part.measurement_method,
+        raw_method: "",
+        raw_length_rule: "",
+        raw_diameter_rule: "",
+        dimensions: &part.dimensions,
+    }))
+}
+
+fn log_metrology_rule_warnings(stage: &str, warnings: &[String]) {
+    if warnings.is_empty() {
+        return;
+    }
+    for line in warnings {
+        eprintln!(
+            "warning: catalogue metrology ({stage}): {line} (falling back to generic measurement)"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4987,5 +5132,177 @@ mod tests {
         assert_eq!(hits[0].description.as_deref(), Some("Best part"));
         assert_eq!(hits[4].ic, "IC-5");
         assert!(hits.windows(2).all(|pair| pair[0].score >= pair[1].score));
+    }
+
+    #[test]
+    fn known_metrology_rules_and_types_produce_no_warnings() {
+        let dir = temp_dir("known-rules");
+        let jpeg = tiny_jpeg();
+        let json_bytes = serde_json::to_vec(&serde_json::json!({
+            "parts": [
+                {
+                    "ic": "BOLT-M8",
+                    "description": "M8x25 hex bolt",
+                    "type": "bolt",
+                    "thread_mm": 8.0,
+                    "length_mm": 25.0,
+                    "diameter_rule": "thread",
+                    "length_rule": "length_mm",
+                    "crops": ["crops/BOLT-M8/a.jpg"]
+                },
+                {
+                    "ic": "NUT-M8",
+                    "description": "M8 nut",
+                    "type": "nut",
+                    "af_mm": 13.0,
+                    "height_mm": 6.5,
+                    "diameter_rule": "af_mm",
+                    "length_rule": "height_mm",
+                    "crops": ["crops/NUT-M8/a.jpg"]
+                },
+                {
+                    "ic": "WASH-8",
+                    "description": "M8 washer",
+                    "type": "washer",
+                    "od_mm": 16.0,
+                    "thickness_mm": 1.6,
+                    "diameter_rule": "od_mm",
+                    "length_rule": "thickness_mm",
+                    "crops": ["crops/WASH-8/a.jpg"]
+                },
+                {
+                    "ic": "PLATE-1",
+                    "description": "Hinge plate",
+                    "type": "other",
+                    "width_mm": 40.0,
+                    "length_mm": 80.0,
+                    "diameter_rule": "width_mm",
+                    "length_rule": "length_mm",
+                    "crops": ["crops/PLATE-1/a.jpg"]
+                },
+                {
+                    "ic": "LBL-1",
+                    "description": "Kit label",
+                    "type": "label",
+                    "crops": ["crops/LBL-1/a.jpg"]
+                },
+                {
+                    "ic": "GROM-1",
+                    "description": "Rubber grommet with valid rules",
+                    "type": "grommet",
+                    "od_mm": 20.0,
+                    "thickness_mm": 4.0,
+                    "diameter_rule": "od_mm",
+                    "length_rule": "thickness_mm",
+                    "crops": ["crops/GROM-1/a.jpg"]
+                }
+            ]
+        }))
+        .unwrap();
+        let tar = pack(&[
+            ("catalogue.json", &json_bytes),
+            ("crops/BOLT-M8/a.jpg", &jpeg),
+            ("crops/NUT-M8/a.jpg", &jpeg),
+            ("crops/WASH-8/a.jpg", &jpeg),
+            ("crops/PLATE-1/a.jpg", &jpeg),
+            ("crops/LBL-1/a.jpg", &jpeg),
+            ("crops/GROM-1/a.jpg", &jpeg),
+        ]);
+        let mut embed = |_bytes: &[u8]| Ok(vec![1.0, 0.0]);
+        let mut silent = |_: &str, _: usize, _: usize| {};
+        let (count, warnings) =
+            import_tar_reporting(&tar, &dir, false, &mut embed, &mut silent).unwrap();
+        assert_eq!(count, 6);
+        assert!(warnings.is_empty(), "expected no warnings, got {warnings:?}");
+    }
+
+    #[test]
+    fn unknown_metrology_rules_warn_without_blocking_import() {
+        let dir = temp_dir("unknown-rules");
+        let jpeg = tiny_jpeg();
+        let json_bytes = serde_json::to_vec(&serde_json::json!({
+            "parts": [
+                {
+                    "ic": "FAKE-DIA",
+                    "description": "Unknown diameter rule",
+                    "type": "bolt",
+                    "diameter_rule": "pitch_mm",
+                    "length_rule": "length_mm",
+                    "crops": ["crops/FAKE-DIA/a.jpg"]
+                },
+                {
+                    "ic": "FAKE-LEN",
+                    "description": "Unknown length rule",
+                    "type": "other",
+                    "diameter_rule": "width_mm",
+                    "length_rule": "arc_span",
+                    "crops": ["crops/FAKE-LEN/a.jpg"]
+                },
+                {
+                    "ic": "FAKE-METHOD",
+                    "description": "Unknown measurement method",
+                    "measurementMethod": "laser_scan",
+                    "crops": ["crops/FAKE-METHOD/a.jpg"]
+                },
+                {
+                    "ic": "FAKE-TYPE",
+                    "description": "Unknown part type with no rules",
+                    "type": "gearbox",
+                    "crops": ["crops/FAKE-TYPE/a.jpg"]
+                }
+            ]
+        }))
+        .unwrap();
+        let tar = pack(&[
+            ("catalogue.json", &json_bytes),
+            ("crops/FAKE-DIA/a.jpg", &jpeg),
+            ("crops/FAKE-LEN/a.jpg", &jpeg),
+            ("crops/FAKE-METHOD/a.jpg", &jpeg),
+            ("crops/FAKE-TYPE/a.jpg", &jpeg),
+        ]);
+        let mut embed = |_bytes: &[u8]| Ok(vec![1.0, 0.0]);
+        let mut silent = |_: &str, _: usize, _: usize| {};
+        let (count, warnings) =
+            import_tar_reporting(&tar, &dir, false, &mut embed, &mut silent).unwrap();
+        assert_eq!(count, 4, "import should still succeed");
+        assert_eq!(warnings.len(), 4);
+        assert!(warnings[0].contains("FAKE-DIA") && warnings[0].contains("pitch_mm"));
+        assert!(warnings[1].contains("FAKE-LEN") && warnings[1].contains("arc_span"));
+        assert!(warnings[2].contains("FAKE-METHOD") && warnings[2].contains("laser_scan"));
+        assert!(warnings[3].contains("FAKE-TYPE") && warnings[3].contains("gearbox"));
+    }
+
+    #[test]
+    fn book_load_check_warns_on_saved_unknown_rules() {
+        let book = Book::from_parts(vec![
+            Part {
+                ic: "OK-1".to_string(),
+                description: "Bolt".to_string(),
+                kind: "bolt".to_string(),
+                measurement_method: "bolt".to_string(),
+                dimensions: serde_json::json!({
+                    "diameter_rule": "thread",
+                    "length_rule": "length_mm"
+                }),
+                crops: Vec::new(),
+                embeddings: Vec::new(),
+                crop_limit: None,
+            },
+            Part {
+                ic: "BAD-1".to_string(),
+                description: "Mystery widget".to_string(),
+                kind: "spline_hub".to_string(),
+                measurement_method: String::new(),
+                dimensions: serde_json::json!({
+                    "diameter_rule": "pitch_circle"
+                }),
+                crops: Vec::new(),
+                embeddings: Vec::new(),
+                crop_limit: None,
+            },
+        ]);
+        let warnings = check_book_metrology_rules(&book);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("BAD-1") && warnings[0].contains("pitch_circle"));
     }
 }

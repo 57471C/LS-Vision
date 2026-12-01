@@ -19,8 +19,41 @@ pub(crate) const ENCODER_FILE: &str = "sam2.1_hiera_base_plus.encoder.onnx";
 pub(crate) const DECODER_FILE: &str = "sam2.1_hiera_base_plus.decoder.onnx";
 const SAM_IMAGE_SIZE: usize = 1024;
 const SAM_MASK_INPUT_SIZE: usize = 256;
+const DEFAULT_MASK_THRESHOLD: f32 = 0.0;
+const DEFAULT_CONTOUR_EPSILON: f64 = 0.004;
 const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SamOptions {
+    pub mask_threshold: f32,
+    pub contour_epsilon: f64,
+}
+
+impl Default for SamOptions {
+    fn default() -> Self {
+        Self {
+            mask_threshold: DEFAULT_MASK_THRESHOLD,
+            contour_epsilon: DEFAULT_CONTOUR_EPSILON,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SamMaskCrop {
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub width: i32,
+    pub height: i32,
+    /// Row-major `width * height` foreground mask (`1` = foreground, `0` = background).
+    pub mask: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SamSegment {
+    pub outline: Vec<[f64; 2]>,
+    pub mask_crop: Option<SamMaskCrop>,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SamPort {
@@ -398,12 +431,13 @@ fn box_prompt_coords(bbox: [i32; 4], width: u32, height: u32) -> Option<[f32; 4]
     ])
 }
 
-/// Bilinear upsample matching PyTorch `align_corners=False`, thresholded at logit > 0.
+/// Bilinear upsample matching PyTorch `align_corners=False`, thresholded at logit > `threshold`.
 fn upsample_and_threshold_mask(
     logits: &[f32],
     mask_w: usize,
     mask_h: usize,
     out_size: usize,
+    threshold: f32,
 ) -> Vec<u8> {
     let mut out = vec![0u8; out_size * out_size];
     if mask_w == 0 || mask_h == 0 || out_size == 0 || logits.len() < mask_w * mask_h {
@@ -439,7 +473,7 @@ fn upsample_and_threshold_mask(
             let top = row0[x0] + (row0[x1] - row0[x0]) * dx;
             let bot = row1[x0] + (row1[x1] - row1[x0]) * dx;
             let val = top + (bot - top) * dy;
-            if val > 0.0 {
+            if val > threshold {
                 dst_row[ox] = 255;
             }
         }
@@ -447,17 +481,90 @@ fn upsample_and_threshold_mask(
     out
 }
 
-fn mask_logits_to_outline(
+fn build_mask_crop(
+    binary_bytes: &[u8],
+    outline: &[[f64; 2]],
+    frame_w: u32,
+    frame_h: u32,
+) -> Option<SamMaskCrop> {
+    if outline.len() < 3
+        || frame_w == 0
+        || frame_h == 0
+        || binary_bytes.len() < SAM_IMAGE_SIZE * SAM_IMAGE_SIZE
+    {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &[x, y] in outline {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    let fw = frame_w as i32;
+    let fh = frame_h as i32;
+    let origin_x = (min_x.floor() as i32 - 2).clamp(0, fw);
+    let origin_y = (min_y.floor() as i32 - 2).clamp(0, fh);
+    let end_x = (max_x.ceil() as i32 + 2).clamp(0, fw);
+    let end_y = (max_y.ceil() as i32 + 2).clamp(0, fh);
+    let width = end_x - origin_x;
+    let height = end_y - origin_y;
+    if width < 2 || height < 2 {
+        return None;
+    }
+    let mut mask = vec![0u8; (width as usize).saturating_mul(height as usize)];
+    let scale_x = SAM_IMAGE_SIZE as f64 / f64::from(frame_w);
+    let scale_y = SAM_IMAGE_SIZE as f64 / f64::from(frame_h);
+    let max_idx = (SAM_IMAGE_SIZE - 1) as isize;
+    for row in 0..height {
+        let sy = ((((f64::from(origin_y + row) + 0.5) * scale_y) - 0.5).round() as isize)
+            .clamp(0, max_idx) as usize;
+        let src_row = &binary_bytes[sy * SAM_IMAGE_SIZE..(sy + 1) * SAM_IMAGE_SIZE];
+        let dst_row =
+            &mut mask[(row as usize) * (width as usize)..(row as usize + 1) * (width as usize)];
+        for col in 0..width {
+            let sx = ((((f64::from(origin_x + col) + 0.5) * scale_x) - 0.5).round() as isize)
+                .clamp(0, max_idx) as usize;
+            if src_row[sx] > 0 {
+                dst_row[col as usize] = 1;
+            }
+        }
+    }
+    Some(SamMaskCrop {
+        origin_x,
+        origin_y,
+        width,
+        height,
+        mask,
+    })
+}
+
+fn extract_segment_from_logits(
     logits: &[f32],
     mask_w: usize,
     mask_h: usize,
     frame_w: u32,
     frame_h: u32,
-) -> Option<Vec<[f64; 2]>> {
+    options: SamOptions,
+) -> Option<SamSegment> {
     if mask_w == 0 || mask_h == 0 || frame_w == 0 || frame_h == 0 || logits.len() < mask_w * mask_h {
         return None;
     }
-    let binary_bytes = upsample_and_threshold_mask(&logits[..mask_w * mask_h], mask_w, mask_h, SAM_IMAGE_SIZE);
+    let threshold = if options.mask_threshold.is_finite() {
+        options.mask_threshold
+    } else {
+        DEFAULT_MASK_THRESHOLD
+    };
+    let binary_bytes = upsample_and_threshold_mask(
+        &logits[..mask_w * mask_h],
+        mask_w,
+        mask_h,
+        SAM_IMAGE_SIZE,
+        threshold,
+    );
     let binary = Mat::new_rows_cols_with_bytes::<u8>(
         SAM_IMAGE_SIZE as i32,
         SAM_IMAGE_SIZE as i32,
@@ -493,13 +600,19 @@ fn mask_logits_to_outline(
         }
     }
     let best = best?;
-    let perimeter = opencv::imgproc::arc_length(&best, true).unwrap_or(0.0);
-    let epsilon = (perimeter * 0.004).clamp(0.75, 3.0);
-    let mut approx: Vector<Point> = Vector::new();
-    let chosen = if opencv::imgproc::approx_poly_dp(&best, &mut approx, epsilon, true).is_ok()
-        && approx.len() >= 3
-    {
-        approx
+    let chosen = if options.contour_epsilon.is_finite() && options.contour_epsilon > 0.0 {
+        let perimeter = opencv::imgproc::arc_length(&best, true).unwrap_or(0.0);
+        let epsilon = (perimeter * options.contour_epsilon).max(0.25);
+        let mut approx: Vector<Point> = Vector::new();
+        if opencv::imgproc::approx_poly_dp(&best, &mut approx, epsilon, true).is_ok()
+            && approx.len() >= 3
+        {
+            approx
+        } else if best.len() >= 3 {
+            best
+        } else {
+            return None;
+        }
     } else if best.len() >= 3 {
         best
     } else {
@@ -510,13 +623,36 @@ fn mask_logits_to_outline(
     let fh = f64::from(frame_h);
     let denom = SAM_IMAGE_SIZE as f64;
     let round1 = |v: f64| (v * 10.0).round() / 10.0;
-    let mut points = Vec::with_capacity(chosen.len());
+    let mut outline = Vec::with_capacity(chosen.len());
     for pt in chosen {
         let px = ((f64::from(pt.x) + 0.5) * fw / denom).clamp(0.0, fw);
         let py = ((f64::from(pt.y) + 0.5) * fh / denom).clamp(0.0, fh);
-        points.push([round1(px), round1(py)]);
+        outline.push([round1(px), round1(py)]);
     }
-    (points.len() >= 3).then_some(points)
+    if outline.len() < 3 {
+        return None;
+    }
+    let mask_crop = build_mask_crop(&binary_bytes, &outline, frame_w, frame_h);
+    Some(SamSegment { outline, mask_crop })
+}
+
+#[cfg(test)]
+fn mask_logits_to_outline(
+    logits: &[f32],
+    mask_w: usize,
+    mask_h: usize,
+    frame_w: u32,
+    frame_h: u32,
+) -> Option<Vec<[f64; 2]>> {
+    extract_segment_from_logits(
+        logits,
+        mask_w,
+        mask_h,
+        frame_w,
+        frame_h,
+        SamOptions::default(),
+    )
+    .map(|segment| segment.outline)
 }
 
 fn owned_f32_tensor(
@@ -548,7 +684,7 @@ fn best_mask_index(iou_scores: &[f32], num_masks: usize) -> usize {
     best_idx
 }
 
-fn decode_box_outline(
+fn decode_box_segment(
     decoder: &mut ort::session::Session,
     image_embed: (&[usize], &[f32]),
     high_res_0: (&[usize], &[f32]),
@@ -558,7 +694,8 @@ fn decode_box_outline(
     box_coords: [f32; 4],
     frame_w: u32,
     frame_h: u32,
-) -> Result<Option<Vec<[f64; 2]>>, String> {
+    options: SamOptions,
+) -> Result<Option<SamSegment>, String> {
     let image_embed_t = ort::value::TensorRef::from_array_view((image_embed.0, image_embed.1))
         .map_err(|err| format!("image_embed: {err}"))?;
     let high_res_0_t = ort::value::TensorRef::from_array_view((high_res_0.0, high_res_0.1))
@@ -614,23 +751,25 @@ fn decode_box_outline(
         .map(|(_, scores)| best_mask_index(scores, num_masks))
         .unwrap_or(0);
     let start = best_idx * plane;
-    Ok(mask_logits_to_outline(
+    Ok(extract_segment_from_logits(
         &mask_data[start..start + plane],
         mask_w,
         mask_h,
         frame_w,
         frame_h,
+        options,
     ))
 }
 
 /// Run the SAM 2.1 encoder once on `rgb` and prompt the decoder with each sensor-space box.
 /// Returns `None` for any box when SAM is unloaded or a mask contour cannot be extracted.
-pub(crate) fn outline_boxes(
+pub(crate) fn segment_boxes(
     rgb: &[u8],
     width: u32,
     height: u32,
     boxes: &[[i32; 4]],
-) -> Vec<Option<Vec<[f64; 2]>>> {
+    options: SamOptions,
+) -> Vec<Option<SamSegment>> {
     if boxes.is_empty() || !is_loaded() {
         return vec![None; boxes.len()];
     }
@@ -683,14 +822,14 @@ pub(crate) fn outline_boxes(
     let mask_input = vec![0.0f32; SAM_MASK_INPUT_SIZE * SAM_MASK_INPUT_SIZE];
     let has_mask_input = [0.0f32; 1];
 
-    let mut outlines = Vec::with_capacity(boxes.len());
+    let mut segments = Vec::with_capacity(boxes.len());
     let mut outlined = 0usize;
     for bbox in boxes {
         let Some(coords) = box_prompt_coords(*bbox, width, height) else {
-            outlines.push(None);
+            segments.push(None);
             continue;
         };
-        match decode_box_outline(
+        match decode_box_segment(
             decoder,
             (&embed_shape, &embed_data),
             (&hr0_shape, &hr0_data),
@@ -700,15 +839,16 @@ pub(crate) fn outline_boxes(
             coords,
             width,
             height,
+            options,
         ) {
-            Ok(Some(poly)) => {
+            Ok(Some(seg)) => {
                 outlined += 1;
-                outlines.push(Some(poly));
+                segments.push(Some(seg));
             }
-            Ok(None) => outlines.push(None),
+            Ok(None) => segments.push(None),
             Err(err) => {
                 eprintln!("warning: {err}");
-                outlines.push(None);
+                segments.push(None);
             }
         }
     }
@@ -717,7 +857,20 @@ pub(crate) fn outline_boxes(
         boxes.len(),
         started.elapsed().as_millis()
     );
-    outlines
+    segments
+}
+
+#[cfg(test)]
+pub(crate) fn outline_boxes(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    boxes: &[[i32; 4]],
+) -> Vec<Option<Vec<[f64; 2]>>> {
+    segment_boxes(rgb, width, height, boxes, SamOptions::default())
+        .into_iter()
+        .map(|segment| segment.map(|seg| seg.outline))
+        .collect()
 }
 
 #[cfg(test)]

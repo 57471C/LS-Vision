@@ -530,6 +530,76 @@ pub(crate) fn measurement_rules(dimensions: &Value) -> MeasurementRules {
     }
 }
 
+/// Stored `(length_rule, diameter_rule)` strings before mapping to fields.
+pub(crate) fn raw_rules(dimensions: &Value) -> (String, String) {
+    let rules = rules_from_value(dimensions);
+    (rules.length_rule, rules.diameter_rule)
+}
+
+/// Stored `(length_rule, diameter_rule)` read directly from a catalogue part map.
+pub(crate) fn raw_rules_from_map(map: &Map<String, Value>) -> (String, String) {
+    let rules = rules_from_map(map);
+    (rules.length_rule, rules.diameter_rule)
+}
+
+pub(crate) fn is_unset_rule(rule: &str) -> bool {
+    rule.trim().is_empty() || matches!(norm(rule).as_str(), "none" | "na")
+}
+
+pub(crate) fn is_known_rule(rule: &str) -> bool {
+    is_unset_rule(rule) || field_for_rule(rule).is_some()
+}
+
+pub(crate) fn is_known_part_type(kind: &str) -> bool {
+    let norm_kind: String = kind
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|ch| if ch == '-' || ch == ' ' { '_' } else { ch })
+        .collect();
+    matches!(
+        norm_kind.as_str(),
+        "" | "bolt"
+            | "screw"
+            | "hex_bolt"
+            | "socket_bolt"
+            | "cap_screw"
+            | "set_screw"
+            | "flange_bolt"
+            | "carriage_bolt"
+            | "stud"
+            | "nut"
+            | "hex_nut"
+            | "nyloc_nut"
+            | "lock_nut"
+            | "flange_nut"
+            | "wing_nut"
+            | "washer"
+            | "flat_washer"
+            | "spring_washer"
+            | "spacer"
+            | "crush_tube"
+            | "cable_tie"
+            | "cabletie"
+            | "spring"
+            | "label"
+            | "sticker"
+            | "other"
+            | "custom"
+            | "generic"
+            | "part"
+            | "fastener"
+            | "plate"
+            | "hinge"
+            | "hinge_plate"
+            | "bracket"
+            | "rivet"
+            | "pin"
+            | "clip"
+            | "hardware"
+    )
+}
+
 fn pack(metrics: &Metrics, rules: &Rules) -> Value {
     let mut value = to_value(metrics);
     if let Some(map) = value.as_object_mut() {

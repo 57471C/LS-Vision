@@ -2,6 +2,7 @@
 // node scripts/metrology.test.ts
 
 import {
+	contourBounds,
 	layoutDimensions,
 	measurementArrowsVisible,
 	METROLOGY_DEFAULTS,
@@ -35,6 +36,9 @@ check("default fixed threshold is 128", missing.fixedThreshold === 128);
 check("default min area is 200", missing.minContourAreaPx === 200);
 check("default length tolerance is 1.5", missing.lengthToleranceMm === 1.5);
 check("default diameter tolerance is 0.8", missing.diameterToleranceMm === 0.8);
+check("default useSam is true", missing.useSam === true);
+check("default samMaskThreshold is 0", missing.samMaskThreshold === 0);
+check("default samContourEpsilon is 0.004", missing.samContourEpsilon === 0.004);
 
 const clamped = readMetrology({
 	enabled: true,
@@ -44,6 +48,9 @@ const clamped = readMetrology({
 	minContourAreaPx: -4,
 	lengthToleranceMm: 2.25,
 	diameterToleranceMm: 0.8,
+	useSam: false,
+	samMaskThreshold: 25,
+	samContourEpsilon: -1,
 });
 check("enabled stays on", clamped.enabled);
 check("margin clamps to 100", clamped.marginPercent === 100);
@@ -54,11 +61,18 @@ check(
 );
 check("negative min area clamps to 0", clamped.minContourAreaPx === 0);
 check("length tolerance is kept", clamped.lengthToleranceMm === 2.25);
+check("useSam false is kept", clamped.useSam === false);
+check("samMaskThreshold clamps to 10", clamped.samMaskThreshold === 10);
+check("samContourEpsilon clamps to 0", clamped.samContourEpsilon === 0);
 
 const saved = metrologyDocument(clamped);
 check(
 	"saved document matches the clamped settings",
-	saved.fixedThreshold === 128 && saved.enabled,
+	saved.fixedThreshold === 128 &&
+		saved.enabled &&
+		saved.useSam === false &&
+		saved.samMaskThreshold === 10 &&
+		saved.samContourEpsilon === 0,
 );
 
 const mismatch = {
@@ -244,6 +258,79 @@ check(
 		washerMarks.some((mark) => mark.text === "Ø 4.0 mm") &&
 		washerMarks.some((mark) => mark.text === "1.6 mm"),
 );
+
+const boltContour: [number, number][] = [
+	[60, 75],
+	[90, 75],
+	[90, 90],
+	[240, 90],
+	[240, 110],
+	[90, 110],
+	[90, 125],
+	[60, 125],
+];
+const boltBbox = contourBounds(boltContour);
+check(
+	"contourBounds computes tight polygon bounds",
+	boltBbox?.x === 60 &&
+		boltBbox?.y === 75 &&
+		boltBbox?.w === 180 &&
+		boltBbox?.h === 50 &&
+		contourBounds([[0, 0], [10, 10]]) === null,
+);
+const boltMarks = layoutDimensions(
+	[
+		{ kind: "length", text: "15.0 mm", x1: 60, y1: 100, x2: 240, y2: 100 },
+		{ kind: "diameter", text: "Ø 2.0 mm", x1: 165, y1: 90, x2: 165, y2: 110 },
+	],
+	true,
+	[],
+	{ x: 0, y: 0, w: 320, h: 200 },
+	1,
+	boltContour,
+);
+const boltDia = boltMarks.find((mark) => mark.kind === "diameter");
+const boltLen = boltMarks.find((mark) => mark.kind === "length");
+check(
+	"sam contour keeps bolt diameter label snug beside the shank instead of past the bolt ends",
+	boltDia !== undefined &&
+		boltLen !== undefined &&
+		boltDia.labelX >= 90 &&
+		boltDia.labelX + boltDia.labelW <= 240 &&
+		Math.abs(boltDia.labelY + boltDia.labelH / 2 - 100) < 40 &&
+		!hits(
+			{
+				x: boltDia.labelX,
+				y: boltDia.labelY,
+				w: boltDia.labelW,
+				h: boltDia.labelH,
+			},
+			{
+				x: boltLen.labelX,
+				y: boltLen.labelY,
+				w: boltLen.labelW,
+				h: boltLen.labelH,
+			},
+		),
+	JSON.stringify({ boltDia, boltLen }),
+);
+
+for (const zoomFactor of [1, 4, 8]) {
+	const unit = 1280 / (640 * zoomFactor);
+	const zoomed = layoutDimensions(
+		[{ kind: "length", text: "25.0 mm", x1: 200, y1: 150, x2: 450, y2: 150 }],
+		false,
+		[],
+		{ x: 0, y: 0, w: 1280, h: 720 },
+		unit,
+	);
+	check(
+		`dimension text and box keep constant screen size at zoom ${zoomFactor}x`,
+		zoomed.length === 1 &&
+			Math.abs(zoomed[0].font / unit - 10) < 0.01 &&
+			Math.abs(zoomed[0].labelH / unit - 14) < 0.01,
+	);
+}
 
 if (failed > 0) {
 	throw new Error(`${failed} metrology checks failed`);
