@@ -2,11 +2,16 @@
 // node scripts/preview-aim.test.ts
 
 import { formatPxMm } from "../src/lib/measure.ts";
+import { clampPanelPosition } from "../src/lib/panel-drag.ts";
 import {
-	marqueeGesture,
 	type MarqueeMark,
+	marqueeGesture,
 	topMarkAt,
 } from "../src/lib/preview-marquee.ts";
+import {
+	formatStillStatus,
+	isSupportedStillFile,
+} from "../src/lib/preview-still.ts";
 
 let failed = 0;
 
@@ -76,6 +81,54 @@ check(
 check(
 	"a short press on empty space is ignored",
 	marqueeGesture(0, 0, null, 8).type === "ignore",
+);
+
+check(
+	"jpg and png files are accepted by mime or extension",
+	isSupportedStillFile("part.jpg", "image/jpeg") &&
+		isSupportedStillFile("part.jpeg", "image/jpg") &&
+		isSupportedStillFile("part.PNG", "image/png") &&
+		isSupportedStillFile("part.jpg", "application/octet-stream") &&
+		isSupportedStillFile("part.png", ""),
+);
+
+check(
+	"unsupported still types and extensions are rejected",
+	!isSupportedStillFile("part.gif", "image/gif") &&
+		!isSupportedStillFile("part.bmp", "image/bmp") &&
+		!isSupportedStillFile("notes.txt", "text/plain") &&
+		!isSupportedStillFile("part.webp", ""),
+);
+
+check(
+	"still status formats filename and dimensions",
+	formatStillStatus("bench.jpg", 1920, 1080) === "bench.jpg · 1920×1080" &&
+		formatStillStatus("   ", 640, 480) === "Still · 640×480" &&
+		formatStillStatus("bench.png", 0, 0) === "bench.png",
+);
+
+const insidePos = clampPanelPosition(120, 80, 300, 200, 1000, 700);
+check(
+	"panel position inside container stays unchanged",
+	insidePos.left === 120 && insidePos.top === 80,
+);
+
+const negativePos = clampPanelPosition(-45, -20, 300, 200, 1000, 700);
+check(
+	"negative panel position clamps to top-left",
+	negativePos.left === 0 && negativePos.top === 0,
+);
+
+const overflowPos = clampPanelPosition(900, 650, 300, 200, 1000, 700);
+check(
+	"panel position clamps inside right and bottom edges",
+	overflowPos.left === 700 && overflowPos.top === 500,
+);
+
+const oversizedPanelPos = clampPanelPosition(40, 30, 1200, 900, 1000, 700);
+check(
+	"oversized panel clamps to origin",
+	oversizedPanelPos.left === 0 && oversizedPanelPos.top === 0,
 );
 
 if (failed > 0) {

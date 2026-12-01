@@ -31,7 +31,11 @@ export type PreviewDetectionMark = {
 // biome-ignore-all lint/correctness/noUnusedVariables: Biome 2.4 does not treat Svelte template references as uses
 // biome-ignore-all lint/correctness/noUnusedImports: Biome 2.4 does not treat Svelte template references as uses
 
+import { onMount } from "svelte";
 import { dinoDisagrees, dinoMatchChoice } from "$lib/dino-feedback";
+import { clampPanelPosition, type PanelPosition } from "$lib/panel-drag";
+
+const DEFAULT_OFFSET = 12;
 
 export let detectMarks: PreviewDetectionMark[] = [];
 export let admin = false;
@@ -46,15 +50,130 @@ export let onChooseMatch: (index: number, event: Event) => void;
 export let onAssignAs: (mark: PreviewDetectionMark, ic: string) => void;
 export let onOpenCatalogueCapture: (mark: PreviewDetectionMark) => void;
 export let onClearDetect: () => void;
+
+let panelEl: HTMLDivElement | undefined;
+let headerEl: HTMLDivElement | undefined;
+let pos: PanelPosition = { left: DEFAULT_OFFSET, top: DEFAULT_OFFSET };
+let dragging = false;
+let dragOrigin = {
+	pointerX: 0,
+	pointerY: 0,
+	left: DEFAULT_OFFSET,
+	top: DEFAULT_OFFSET,
+};
+
+function containerMetrics() {
+	const panel = panelEl;
+	if (!panel) return null;
+	const parent = panel.offsetParent;
+	const containerWidth = parent instanceof HTMLElement ? parent.clientWidth : 0;
+	const containerHeight =
+		parent instanceof HTMLElement ? parent.clientHeight : 0;
+	return {
+		panelWidth: panel.offsetWidth,
+		panelHeight: panel.offsetHeight,
+		containerWidth,
+		containerHeight,
+	};
+}
+
+function clampCurrent() {
+	const metrics = containerMetrics();
+	if (!metrics) return;
+	pos = clampPanelPosition(
+		pos.left,
+		pos.top,
+		metrics.panelWidth,
+		metrics.panelHeight,
+		metrics.containerWidth,
+		metrics.containerHeight,
+	);
+}
+
+function onHeaderPointerDown(event: PointerEvent) {
+	if (event.button !== 0) return;
+	event.preventDefault();
+	event.stopPropagation();
+	clampCurrent();
+	dragging = true;
+	dragOrigin = {
+		pointerX: event.clientX,
+		pointerY: event.clientY,
+		left: pos.left,
+		top: pos.top,
+	};
+	headerEl?.setPointerCapture(event.pointerId);
+}
+
+function onHeaderPointerMove(event: PointerEvent) {
+	if (!dragging) return;
+	event.stopPropagation();
+	const nextLeft = dragOrigin.left + (event.clientX - dragOrigin.pointerX);
+	const nextTop = dragOrigin.top + (event.clientY - dragOrigin.pointerY);
+	const metrics = containerMetrics();
+	if (!metrics) {
+		pos = { left: Math.max(0, nextLeft), top: Math.max(0, nextTop) };
+		return;
+	}
+	pos = clampPanelPosition(
+		nextLeft,
+		nextTop,
+		metrics.panelWidth,
+		metrics.panelHeight,
+		metrics.containerWidth,
+		metrics.containerHeight,
+	);
+}
+
+function endDrag(event?: PointerEvent) {
+	if (!dragging) return;
+	dragging = false;
+	if (event && headerEl?.hasPointerCapture(event.pointerId)) {
+		headerEl.releasePointerCapture(event.pointerId);
+	}
+}
+
+onMount(() => {
+	const panel = panelEl;
+	if (!panel) return;
+	clampCurrent();
+	const observer = new ResizeObserver(() => clampCurrent());
+	observer.observe(panel);
+	if (panel.offsetParent instanceof HTMLElement) {
+		observer.observe(panel.offsetParent);
+	}
+	return () => observer.disconnect();
+});
 </script>
 
 <div
-	class="absolute left-3 top-3 z-[4] max-h-[75vh] w-[min(28rem,calc(100%-1.5rem))] overflow-auto border border-neutral-700 bg-neutral-950/95 px-4 py-3"
+	bind:this={panelEl}
+	class="absolute z-[4] flex max-h-[75vh] w-[min(28rem,calc(100%-1.5rem))] flex-col border border-neutral-700 bg-neutral-950/95"
+	style:left="{pos.left}px"
+	style:top="{pos.top}px"
 	on:pointerdown|stopPropagation
 >
-	<p class="text-xs font-semibold uppercase tracking-widest text-neutral-400">
-		Detections
-	</p>
+	<div
+		bind:this={headerEl}
+		class="flex shrink-0 select-none touch-none items-center justify-between gap-2 border-b border-neutral-800 px-4 py-2.5"
+		class:cursor-grab={!dragging}
+		class:cursor-grabbing={dragging}
+		title="Drag to move"
+		data-detections-handle
+		on:pointerdown={onHeaderPointerDown}
+		on:pointermove={onHeaderPointerMove}
+		on:pointerup={endDrag}
+		on:pointercancel={endDrag}
+		on:lostpointercapture={() => {
+			dragging = false;
+		}}
+	>
+		<p class="text-xs font-semibold uppercase tracking-widest text-neutral-400">
+			Detections
+		</p>
+		<span class="text-xs tracking-widest text-neutral-600" aria-hidden="true">⋮⋮</span>
+	</div>
+	<div class="min-h-0 flex-1 overflow-auto px-4 py-3">
 	{#if detectMarks.length === 0}
 		<p class="mt-1 text-base text-neutral-200">No detections.</p>
 	{:else}
@@ -150,4 +269,5 @@ export let onClearDetect: () => void;
 	>
 		Clear
 	</button>
+	</div>
 </div>

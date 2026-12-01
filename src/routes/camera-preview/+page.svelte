@@ -58,6 +58,11 @@ import {
 	type PreviewBox,
 } from "$lib/preview-detect";
 import { marqueeGesture, topMarkAt } from "$lib/preview-marquee";
+import {
+	formatStillStatus,
+	isSupportedStillFile,
+	STILL_IMAGE_ACCEPT,
+} from "$lib/preview-still";
 import ReferencesModal from "$lib/settings/ReferencesModal.svelte";
 
 const PREVIEW_CHANNEL = "ls-vision-camera-preview";
@@ -234,6 +239,13 @@ let barEl: HTMLDivElement | undefined;
 let barVisible = false;
 let barFocused = false;
 let barTimer: ReturnType<typeof setTimeout> | null = null;
+let imageInputEl: HTMLInputElement | undefined;
+let loadedImage = "";
+let loadedName = "";
+let loadedW = 0;
+let loadedH = 0;
+let imageError = "";
+let imageLoadId = 0;
 
 $: shownMarquee = marqueeDraft ?? marquee;
 
@@ -893,7 +905,12 @@ function onKeyDown(event: KeyboardEvent) {
 		measureLine = null;
 		return;
 	}
-	if (event.key === "Enter" && !snapshotOpen && !typingTarget(event)) {
+	if (
+		event.key === "Enter" &&
+		!snapshotOpen &&
+		!loadedImage &&
+		!typingTarget(event)
+	) {
 		event.preventDefault();
 		void takeSnapshot();
 		return;
@@ -1087,6 +1104,7 @@ function setFullRes(next: boolean, manual = true) {
 	fullRes = next;
 	paintStamps.length = 0;
 	canvasFps = "";
+	if (loadedImage) return;
 	generation += 1;
 	void runPreview(generation);
 }
@@ -1301,6 +1319,12 @@ async function drawFrame(url: string): Promise<boolean> {
 function useIndex(next: number) {
 	if (next === index) return;
 	index = next;
+	imageLoadId += 1;
+	loadedImage = "";
+	loadedName = "";
+	loadedW = 0;
+	loadedH = 0;
+	imageError = "";
 	message = "";
 	failed = false;
 	status = "";
@@ -1339,8 +1363,117 @@ async function retitle(next: number) {
 	}
 }
 
+function readImageFile(file: File): Promise<string> {
+	return new Promise((resolve, reject) => {
+		const reader = new FileReader();
+		reader.onload = () => {
+			if (typeof reader.result === "string" && reader.result)
+				resolve(reader.result);
+			else reject(new Error("Could not read the image."));
+		};
+		reader.onerror = () =>
+			reject(reader.error ?? new Error("Could not read the image."));
+		reader.readAsDataURL(file);
+	});
+}
+
+function openImagePicker() {
+	if (snapshotOpen || detectBusy) return;
+	imageError = "";
+	if (imageInputEl) {
+		imageInputEl.value = "";
+		imageInputEl.click();
+	}
+}
+
+function onImageFileChange(event: Event) {
+	const input = event.currentTarget as HTMLInputElement;
+	const file = input.files?.[0] ?? null;
+	input.value = "";
+	if (file) void loadStillFile(file);
+}
+
+async function loadStillFile(file: File) {
+	if (!isSupportedStillFile(file.name, file.type)) {
+		imageError = "Choose a JPG or PNG image.";
+		return;
+	}
+	const token = ++imageLoadId;
+	imageError = "";
+	let dataUrl = "";
+	let bitmap: ImageBitmap | null = null;
+	try {
+		dataUrl = await readImageFile(file);
+		bitmap = await createImageBitmap(file);
+		if (closed || token !== imageLoadId) return;
+		const node = canvasEl;
+		const context = node?.getContext("2d", { alpha: false });
+		if (!node || !context) {
+			imageError = "Could not draw that image.";
+			return;
+		}
+		generation += 1;
+		loadedImage = dataUrl;
+		loadedName = file.name;
+		loadedW = bitmap.width;
+		loadedH = bitmap.height;
+		clearDetect();
+		cancelScaleMode();
+		measureLine = null;
+		resetView();
+		if (node.width !== bitmap.width || node.height !== bitmap.height) {
+			node.width = bitmap.width;
+			node.height = bitmap.height;
+		}
+		context.fillStyle = "#000000";
+		context.fillRect(0, 0, bitmap.width, bitmap.height);
+		context.drawImage(bitmap, 0, 0);
+		frameW = bitmap.width;
+		frameH = bitmap.height;
+		painted = true;
+		lastFrame = dataUrl;
+		failed = false;
+		message = "";
+		canvasFps = "";
+		paintStamps.length = 0;
+		status = formatStillStatus(file.name, bitmap.width, bitmap.height);
+		fitFrame();
+	} catch {
+		if (!closed && token === imageLoadId) {
+			imageError = "Could not load that image.";
+		}
+	} finally {
+		bitmap?.close();
+	}
+}
+
+function resumeCamera() {
+	if (!loadedImage || snapshotOpen || detectBusy) return;
+	imageLoadId += 1;
+	loadedImage = "";
+	loadedName = "";
+	loadedW = 0;
+	loadedH = 0;
+	imageError = "";
+	message = "";
+	failed = false;
+	status = "";
+	painted = false;
+	canvasFps = "";
+	paintStamps.length = 0;
+	frameW = 0;
+	frameH = 0;
+	lastFrame = "";
+	clearDetect();
+	cancelScaleMode();
+	measureLine = null;
+	resetView();
+	generation += 1;
+	void runPreview(generation);
+}
+
 async function runPreview(gen: number) {
-	while (gen === generation) {
+	while (gen === generation && !loadedImage) {
 		const started = performance.now();
 		const current = index;
 		try {
@@ -1348,7 +1481,7 @@ async function runPreview(gen: number) {
 				index: current,
 				fullRes,
 			});
-			if (gen !== generation || current !== index) return;
+			if (gen !== generation || current !== index || loadedImage) return;
 			if (body.status === "fail" || !body.image) {
 				failed = true;
 				status = "";
@@ -1357,13 +1490,13 @@ async function runPreview(gen: number) {
 				continue;
 			}
 			const drew = await drawFrame(body.image);
-			if (gen !== generation || current !== index) return;
+			if (gen !== generation || current !== index || loadedImage) return;
 			if (drew) notePaint(performance.now());
 			status = formatStatus(body, canvasFps);
 			message = "";
 			failed = false;
 		} catch (err: unknown) {
-			if (gen !== generation || current !== index) return;
+			if (gen !== generation || current !== index || loadedImage) return;
 			failed = true;
 			status = "";
 			message =
@@ -1374,7 +1507,7 @@ async function runPreview(gen: number) {
 			continue;
 		}
 		const remain = frameMs() - (performance.now() - started);
-		if (gen === generation && remain > 0) await sleep(remain);
+		if (gen === generation && !loadedImage && remain > 0) await sleep(remain);
 	}
 }
 
@@ -1406,7 +1539,7 @@ function toggleScaleMode() {
 	measureOn = false;
 	measureLine = null;
 	scaleMode = true;
-	if (!fullRes) {
+	if (!loadedImage && !fullRes) {
 		scaleAutoFullRes = true;
 		setFullRes(true, false);
 	}
@@ -1713,7 +1846,10 @@ async function refreshModel() {
 // Preview check only. The operator page still owns BoM comparison and banners.
 async function runDetect() {
 	if (!modelReady || detectBusy || snapshotOpen) return;
-	const image = lastFrame;
+	const still = loadedImage;
+	const stillW = loadedW;
+	const stillH = loadedH;
+	const image = still || lastFrame;
 	const width = frameW;
 	const height = frameH;
 	if (!image || width < 1 || height < 1) {
@@ -1732,25 +1868,63 @@ async function runDetect() {
 	closeCatalogue();
 	forgetMarquee("vector");
 	try {
-		const snap = await invoke<PreviewBody>("capture_snapshot", {
-			index: camera,
-		});
-		if (closed || gen !== detectGeneration || camera !== index) return;
-		if (snap.status === "fail") {
-			detectImage = "";
-			sourceW = 0;
-			sourceH = 0;
-			detectMarks = [];
-			detectNote = snap.message || "No frame.";
-			forgetMarquee("frame");
-			return;
+		let fullW = width;
+		let fullH = height;
+		let body: unknown;
+		if (still) {
+			fullW = stillW > 0 ? stillW : width;
+			fullH = stillH > 0 ? stillH : height;
+			body = await invoke<unknown>("detect_image", {
+				image: still,
+				holdReferences: true,
+				confidence: detectConfidence,
+				dinoFeedback: true,
+			});
+			if (
+				closed ||
+				gen !== detectGeneration ||
+				camera !== index ||
+				loadedImage !== still
+			) {
+				return;
+			}
+		} else {
+			const snap = await invoke<PreviewBody>("capture_snapshot", {
+				index: camera,
+			});
+			if (
+				closed ||
+				gen !== detectGeneration ||
+				camera !== index ||
+				loadedImage
+			) {
+				return;
+			}
+			if (snap.status === "fail") {
+				detectImage = "";
+				sourceW = 0;
+				sourceH = 0;
+				detectMarks = [];
+				detectNote = snap.message || "No frame.";
+				forgetMarquee("frame");
+				return;
+			}
+			body = await invoke<unknown>("detect_image", {
+				holdReferences: true,
+				confidence: detectConfidence,
+				dinoFeedback: true,
+			});
+			if (
+				closed ||
+				gen !== detectGeneration ||
+				camera !== index ||
+				loadedImage
+			) {
+				return;
+			}
+			fullW = typeof snap.width === "number" ? snap.width : width;
+			fullH = typeof snap.height === "number" ? snap.height : height;
 		}
-		const body = await invoke<unknown>("detect_image", {
-			holdReferences: true,
-			confidence: detectConfidence,
-			dinoFeedback: true,
-		});
-		if (closed || gen !== detectGeneration || camera !== index) return;
 		const message = detectFailure(body);
 		if (message) {
 			detectImage = "";
@@ -1768,8 +1942,6 @@ async function runDetect() {
 			}
 			return;
 		}
-		const fullW = typeof snap.width === "number" ? snap.width : width;
-		const fullH = typeof snap.height === "number" ? snap.height : height;
 		forgetMarquee("view");
 		sourceW = fullW;
 		sourceH = fullH;
@@ -1784,23 +1956,24 @@ async function runDetect() {
 			height,
 		);
 		detectNote = "";
-		// Label file only. The Enter dialog still saves the JPEG.
-		const labelW = typeof snap.width === "number" ? Math.round(snap.width) : 0;
-		const labelH =
-			typeof snap.height === "number" ? Math.round(snap.height) : 0;
-		if (labelW > 0 && labelH > 0) {
-			try {
-				await invoke("save_detect_labels", {
-					width: labelW,
-					height: labelH,
-					boxes: boxesFromDetect(body),
-				});
-			} catch (err: unknown) {
-				if (closed || gen !== detectGeneration) return;
-				detectNote = invokeMessage(err, "Could not save the label file.");
+		if (!still) {
+			// Label file only. The Enter dialog still saves the JPEG.
+			const labelW = Math.round(fullW);
+			const labelH = Math.round(fullH);
+			if (labelW > 0 && labelH > 0) {
+				try {
+					await invoke("save_detect_labels", {
+						width: labelW,
+						height: labelH,
+						boxes: boxesFromDetect(body),
+					});
+				} catch (err: unknown) {
+					if (closed || gen !== detectGeneration) return;
+					detectNote = invokeMessage(err, "Could not save the label file.");
+				}
+			} else if (!closed && gen === detectGeneration) {
+				detectNote = "Could not save the label file.";
 			}
-		} else if (!closed && gen === detectGeneration) {
-			detectNote = "Could not save the label file.";
 		}
 		if (admin && gen === detectGeneration) void loadClassNames();
 	} catch (err: unknown) {
@@ -2179,7 +2352,7 @@ onMount(() => {
 	if (viewportEl) observer.observe(viewportEl);
 	void refreshModel();
 	void loadInitialSettings().then(() => {
-		if (generation === 0) void runPreview(generation);
+		if (generation === 0 && !loadedImage) void runPreview(generation);
 	});
 	return () => {
 		generation += 1;
@@ -2244,6 +2417,36 @@ onDestroy(() => {
 			{/if}
 		</div>
 		<div class="flex min-w-0 items-center gap-2">
+			<input
+				bind:this={imageInputEl}
+				type="file"
+				accept={STILL_IMAGE_ACCEPT}
+				class="sr-only"
+				tabindex="-1"
+				on:change={onImageFileChange}
+			/>
+			{#if loadedImage}
+				<button
+					type="button"
+					class="inline-flex h-7 shrink-0 items-center border border-amber-300 bg-amber-400 px-2 text-xs font-semibold text-neutral-950 disabled:opacity-50"
+					aria-label="Back to camera"
+					title="Resume live camera feed"
+					disabled={snapshotOpen || detectBusy}
+					on:click={resumeCamera}
+				>
+					Back to camera
+				</button>
+			{/if}
+			<button
+				type="button"
+				class="inline-flex h-7 shrink-0 items-center border border-neutral-600 bg-neutral-800 px-2 text-xs font-semibold text-neutral-100 disabled:opacity-50"
+				aria-label="Load image"
+				title="Load a JPG or PNG still into the preview"
+				disabled={snapshotOpen || detectBusy}
+				on:click={openImagePicker}
+			>
+				Load image
+			</button>
 			<button
 				type="button"
 				class="inline-flex h-7 shrink-0 items-center border px-2 text-xs font-semibold {referencesOpen
@@ -2319,6 +2522,9 @@ onDestroy(() => {
 	{#if snapshotSaved}
 		<p class="shrink-0 px-4 py-1 text-xs text-neutral-200">{snapshotSaved}</p>
 	{/if}
+	{#if imageError}
+		<p class="shrink-0 px-4 py-1 text-xs text-amber-200">{imageError}</p>
+	{/if}
 	<div
 		bind:this={viewportEl}
 		class="relative min-h-0 flex-1 select-none overflow-hidden bg-black"
@@ -2347,12 +2553,10 @@ onDestroy(() => {
 		{#if painted && frameW > 0 && frameH > 0}
 			<div
 				class="pointer-events-none absolute z-[3]"
-				style:left="{fitLeft}px"
-				style:top="{fitTop}px"
-				style:width="{fitW}px"
-				style:height="{fitH}px"
-				style:transform="translate({panX}px, {panY}px) scale({zoom})"
-				style:transform-origin="0 0"
+				style:left="{fitLeft + panX}px"
+				style:top="{fitTop + panY}px"
+				style:width="{fitW * zoom}px"
+				style:height="{fitH * zoom}px"
 			>
 				<MeasureOverlay
 					active={lineActive}
@@ -2369,12 +2573,10 @@ onDestroy(() => {
 				class:pointer-events-none={!marqueeHit && !detectHit}
 				class:cursor-crosshair={marqueeHit}
 				class:cursor-pointer={detectHit && !marqueeHit}
-				style:left="{fitLeft}px"
-				style:top="{fitTop}px"
-				style:width="{fitW}px"
-				style:height="{fitH}px"
-				style:transform="translate({panX}px, {panY}px) scale({zoom})"
-				style:transform-origin="0 0"
+				style:left="{fitLeft + panX}px"
+				style:top="{fitTop + panY}px"
+				style:width="{fitW * zoom}px"
+				style:height="{fitH * zoom}px"
 				data-preview-frame
 				data-marquee-hit={marqueeHit ? "true" : "false"}
 				data-catalogue-hit={detectHit ? "true" : "false"}
