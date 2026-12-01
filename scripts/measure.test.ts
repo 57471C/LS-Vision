@@ -22,6 +22,7 @@ import {
 	measureReadout,
 	parseMillimetres,
 	scaleFromLength,
+	TICK_HALF_PX,
 } from "../src/lib/measure.ts";
 
 let failed = 0;
@@ -265,6 +266,77 @@ check(
 check(
 	"storing another camera does not change the active resolution",
 	settingsForCamera(reloaded.camera, 0).resolution === "1280x720@30",
+);
+
+const tickSample: ImageLine = { x1: 120, y1: 180, x2: 320, y2: 330 };
+for (const zoomFactor of [1, 4, 8]) {
+	const fitW = 640;
+	const fitH = 360;
+	const viewW = fitW * zoomFactor;
+	const viewH = fitH * zoomFactor;
+	const zoomedTicks = endTicks(tickSample, 1280, 720, viewW, viewH);
+	const screenTickLen = zoomedTicks
+		? Math.hypot(
+				((zoomedTicks[0].x2 - zoomedTicks[0].x1) * viewW) / 1280,
+				((zoomedTicks[0].y2 - zoomedTicks[0].y1) * viewH) / 720,
+			)
+		: 0;
+	check(
+		`endTicks keeps on-screen tick length constant at ${zoomFactor}x zoom`,
+		Math.abs(screenTickLen - TICK_HALF_PX * 2) < 1e-9,
+	);
+}
+
+const unzoomedRect = { left: 100, top: 40, width: 640, height: 360 };
+const zoomLevel = 4;
+const panOffset = { x: -420, y: -180 };
+const zoomedRect = {
+	left: unzoomedRect.left + panOffset.x,
+	top: unzoomedRect.top + panOffset.y,
+	width: unzoomedRect.width * zoomLevel,
+	height: unzoomedRect.height * zoomLevel,
+};
+// Same image point (320, 180) and (640, 180) in 1280x720 coordinates under 1x and 4x+pan rects.
+const p1Zoom1 = imagePoint(
+	unzoomedRect.left + (320 / 1280) * unzoomedRect.width,
+	unzoomedRect.top + (180 / 720) * unzoomedRect.height,
+	unzoomedRect,
+	1280,
+	720,
+);
+const p2Zoom1 = imagePoint(
+	unzoomedRect.left + (640 / 1280) * unzoomedRect.width,
+	unzoomedRect.top + (180 / 720) * unzoomedRect.height,
+	unzoomedRect,
+	1280,
+	720,
+);
+const p1Zoom4 = imagePoint(
+	zoomedRect.left + (320 / 1280) * zoomedRect.width,
+	zoomedRect.top + (180 / 720) * zoomedRect.height,
+	zoomedRect,
+	1280,
+	720,
+);
+const p2Zoom4 = imagePoint(
+	zoomedRect.left + (640 / 1280) * zoomedRect.width,
+	zoomedRect.top + (180 / 720) * zoomedRect.height,
+	zoomedRect,
+	1280,
+	720,
+);
+const line1 = p1Zoom1 && p2Zoom1 ? finishLine(p1Zoom1, p2Zoom1) : null;
+const line4 = p1Zoom4 && p2Zoom4 ? finishLine(p1Zoom4, p2Zoom4) : null;
+const scale1 = line1 ? scaleFromLength(40, lineLength(line1), 1280, 720) : null;
+const scale4 = line4 ? scaleFromLength(40, lineLength(line4), 1280, 720) : null;
+check(
+	"zoomed and panned rect produces the exact same image pixel length and mmPerPx",
+	line1 !== null &&
+		line4 !== null &&
+		scale1 !== null &&
+		scale4 !== null &&
+		Math.abs(lineLength(line1) - lineLength(line4)) < 1e-9 &&
+		Math.abs(scale1.mmPerPx - scale4.mmPerPx) < 1e-12,
 );
 
 if (failed > 0) {
