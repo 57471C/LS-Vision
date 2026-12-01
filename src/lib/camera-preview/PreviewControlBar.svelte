@@ -126,34 +126,36 @@ export let onDetect: () => void;
 		</div>
 	</div>
 	<div class="flex items-center gap-3">
-		<span class="shrink-0 text-[11px] font-semibold uppercase tracking-widest text-neutral-300">Focus</span>
-		<input
-			type="range"
-			class="focus-slider min-w-0 flex-1"
-			min="0"
-			max="100"
-			step="1"
-			value={focus}
-			style="--fill: {focus}%"
-			aria-label="Focus"
-			disabled={snapshotOpen}
-			on:input={onFocusInput}
-		/>
-		<button
-			type="button"
-			class="shrink-0 border border-neutral-500 bg-neutral-800 px-2 py-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-100 disabled:opacity-50"
-			aria-label="Autofocus"
-			disabled={snapshotOpen}
-			on:click={onAutoFocus}
-		>
-			Auto
-		</button>
-		<span class="w-8 shrink-0 text-right font-mono text-sm tabular-nums text-neutral-100">{focus}</span>
-		{#if focusStatus}
-			<span class="shrink-0 text-xs text-neutral-200">{focusStatus}</span>
-		{/if}
-		{#if focusNotice}
-			<span class="max-w-36 truncate text-xs text-amber-300" title={focusNotice}>{focusNotice}</span>
+		{#if cameraType === "uvc"}
+			<span class="shrink-0 text-[11px] font-semibold uppercase tracking-widest text-neutral-300">Focus</span>
+			<input
+				type="range"
+				class="focus-slider w-[150px] shrink-0"
+				min="0"
+				max="100"
+				step="1"
+				value={focus}
+				style="--fill: {focus}%"
+				aria-label="Focus"
+				disabled={snapshotOpen}
+				on:input={onFocusInput}
+			/>
+			<button
+				type="button"
+				class="shrink-0 border border-neutral-500 bg-neutral-800 px-2 py-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-100 disabled:opacity-50"
+				aria-label="Autofocus"
+				disabled={snapshotOpen}
+				on:click={onAutoFocus}
+			>
+				Auto
+			</button>
+			<span class="w-8 shrink-0 text-right font-mono text-sm tabular-nums text-neutral-100">{focus}</span>
+			{#if focusStatus}
+				<span class="shrink-0 text-xs text-neutral-200">{focusStatus}</span>
+			{/if}
+			{#if focusNotice}
+				<span class="max-w-36 truncate text-xs text-amber-300" title={focusNotice}>{focusNotice}</span>
+			{/if}
 		{/if}
 		<div class="ml-auto flex shrink-0 items-center gap-2">
 			<label

@@ -5,6 +5,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { onDestroy, onMount, tick } from "svelte";
 import DetectionsPanel, {
+	type AssignRowNote,
 	type PreviewDetectionMark,
 } from "$lib/camera-preview/DetectionsPanel.svelte";
 import PreviewControlBar from "$lib/camera-preview/PreviewControlBar.svelte";
@@ -24,7 +25,11 @@ import { catalogueMiss, readMatchThreshold } from "$lib/catalogue-capture";
 import DetectingOverlay from "$lib/DetectingOverlay.svelte";
 import DimensionMarks from "$lib/DimensionMarks.svelte";
 import { boxesFromDetect } from "$lib/detect-labels";
-import { type DinoMatch, dinoMatchLabel } from "$lib/dino-feedback";
+import {
+	type DinoMatch,
+	dinoMatchLabel,
+	readDinoMatches,
+} from "$lib/dino-feedback";
 import MeasureOverlay from "$lib/MeasureOverlay.svelte";
 import {
 	type CameraScale,
@@ -53,6 +58,7 @@ import {
 	type PreviewBox,
 } from "$lib/preview-detect";
 import { marqueeGesture, topMarkAt } from "$lib/preview-marquee";
+import ReferencesModal from "$lib/settings/ReferencesModal.svelte";
 
 const PREVIEW_CHANNEL = "ls-vision-camera-preview";
 const ADMIN_FLAG = "ls-vision-settings-open";
@@ -124,6 +130,8 @@ let snapshotFolder = "";
 let snapshotDay = "";
 let snapshotMessage = "";
 let snapshotSaved = "";
+let referencesOpen = false;
+let referencesEpoch = 0;
 
 type DetectMark = PreviewDetectionMark;
 
@@ -169,21 +177,19 @@ let detectH = 0;
 let detectMarks: DetectMark[] = [];
 let detectNote = "";
 let admin = false;
-// The each block has to read this array itself. A helper is not redrawn when it changes.
-let selected: number[] = [];
-let saveBusy = false;
-let saveNote = "";
-let saveGeneration = 0;
 let matchThreshold = 0.7;
 let captureMark: DetectMark | null = null;
 let captureIc = "";
 let captureImage = "";
 let captureBusy = false;
 let captureNote = "";
+let captureSuggestions: DinoMatch[] = [];
+let captureSuggestionsBusy = false;
 let captureGen = 0;
 let cataloguePress: DetectMark | null = null;
 let chosenIc: Record<string, string> = {};
-let assignBusy = false;
+let assignBusyIndex: number | null = null;
+let assignNotes: Record<number, AssignRowNote> = {};
 let assignGen = 0;
 let sourceW = 0;
 let sourceH = 0;
@@ -804,7 +810,7 @@ function onFocusInput(event: Event) {
 }
 
 function onWheel(event: WheelEvent) {
-	if (!event.ctrlKey) return;
+	if (referencesOpen || !event.ctrlKey) return;
 	event.preventDefault();
 	zoomAt(event.clientX, event.clientY, event.deltaY);
 }
@@ -827,6 +833,7 @@ function releaseSpace() {
 }
 
 function onKeyDown(event: KeyboardEvent) {
+	if (referencesOpen) return;
 	if (event.code === "Space") {
 		if (snapshotOpen || typingTarget(event)) return;
 		event.preventDefault();
@@ -940,7 +947,7 @@ function previewPoint(event: PointerEvent): { x: number; y: number } | null {
 }
 
 function placeAim(clientX: number, clientY: number, keepOutside: boolean) {
-	if (!admin || !crosshairs || snapshotOpen || scaleModal) {
+	if (!admin || !crosshairs || snapshotOpen || scaleModal || referencesOpen) {
 		if (aim) aim = null;
 		return;
 	}
@@ -1102,6 +1109,8 @@ function closeCatalogue() {
 	captureImage = "";
 	captureBusy = false;
 	captureNote = "";
+	captureSuggestions = [];
+	captureSuggestionsBusy = false;
 	cataloguePress = null;
 }
 
@@ -1192,10 +1201,6 @@ function onPointerUp(event: PointerEvent) {
 	);
 	if (pressed?.catalogueMiss && gesture.type !== "marquee") {
 		void openCatalogueCapture(pressed);
-		return;
-	}
-	if (gesture.type === "select") {
-		toggleMark(gesture.index);
 		return;
 	}
 	if (gesture.type === "marquee" && draft) void commitMarquee(draft);
@@ -1437,6 +1442,17 @@ async function confirmScale() {
 	}
 }
 
+function closeReferences() {
+	referencesOpen = false;
+}
+
+function openReferences() {
+	if (snapshotOpen) return;
+	cancelDraft();
+	referencesEpoch += 1;
+	referencesOpen = true;
+}
+
 $: scaleText = scale ? formatScale(scale, frameW) : "";
 $: measureLabel = measureLine
 	? formatReadout(measureReadout(lineLength(measureLine), frameW, scale))
@@ -1445,6 +1461,7 @@ $: lineActive =
 	(scaleMode || measureOn) &&
 	!scaleModal &&
 	!snapshotOpen &&
+	!referencesOpen &&
 	!spaceDown &&
 	!panning;
 $: overlayW = detectImage && detectW > 0 ? detectW : frameW;
@@ -1458,6 +1475,7 @@ $: marqueeHit =
 	!spaceDown &&
 	!panning &&
 	!snapshotOpen &&
+	!referencesOpen &&
 	!scaleModal &&
 	!captureMark;
 $: catalogueHit =
@@ -1467,6 +1485,7 @@ $: catalogueHit =
 	!spaceDown &&
 	!panning &&
 	!snapshotOpen &&
+	!referencesOpen &&
 	!scaleModal &&
 	!captureMark;
 
@@ -1604,11 +1623,10 @@ function clearDetect() {
 	detectMarks = [];
 	detectNote = "";
 	chosenIc = {};
+	assignGen += 1;
+	assignBusyIndex = null;
+	assignNotes = {};
 	closeCatalogue();
-	selected = [];
-	saveNote = "";
-	saveGeneration += 1;
-	saveBusy = false;
 	forgetMarquee("frame");
 }
 
@@ -1644,10 +1662,10 @@ async function runDetect() {
 	detectBusy = true;
 	detectNote = "";
 	chosenIc = {};
+	assignGen += 1;
+	assignBusyIndex = null;
+	assignNotes = {};
 	closeCatalogue();
-	selected = [];
-	saveNote = "";
-	saveGeneration += 1;
 	forgetMarquee("vector");
 	try {
 		const snap = await invoke<PreviewBody>("capture_snapshot", {
@@ -1737,7 +1755,6 @@ async function runDetect() {
 function applyAdmin(next: boolean) {
 	admin = next;
 	if (!next) {
-		selected = [];
 		forgetMarquee("vector");
 		cancelScaleMode();
 		crosshairs = false;
@@ -1769,13 +1786,23 @@ function readAdmin(params: URLSearchParams): boolean {
 	return params.get("admin") === "1";
 }
 
-function toggleMark(index: number) {
-	if (!admin) return;
-	const mark = detectMarks.find((item) => item.index === index);
-	if (!mark?.embed) return;
-	selected = selected.includes(index)
-		? selected.filter((item) => item !== index)
-		: [...selected, index];
+async function loadCatalogueSuggestions(mark: DetectMark, gen: number) {
+	try {
+		const hits = await invoke<unknown>("suggest_catalogue_crop", {
+			x1: mark.sensor[0],
+			y1: mark.sensor[1],
+			x2: mark.sensor[2],
+			y2: mark.sensor[3],
+			limit: 5,
+		});
+		if (closed || gen !== captureGen) return;
+		captureSuggestions = readDinoMatches(hits);
+	} catch {
+		if (closed || gen !== captureGen) return;
+		captureSuggestions = [];
+	} finally {
+		if (gen === captureGen) captureSuggestionsBusy = false;
+	}
 }
 
 async function openCatalogueCapture(mark: DetectMark) {
@@ -1786,7 +1813,10 @@ async function openCatalogueCapture(mark: DetectMark) {
 	captureImage = "";
 	captureNote = "";
 	captureBusy = true;
+	captureSuggestions = [];
+	captureSuggestionsBusy = true;
 	if (classNames.length === 0) void loadClassNames();
+	void loadCatalogueSuggestions(mark, gen);
 	try {
 		const body = await invoke<{ image?: unknown }>("preview_catalogue_crop", {
 			x1: mark.sensor[0],
@@ -1853,12 +1883,22 @@ function chooseMatch(index: number, event: Event) {
 			: "";
 	if (!value) return;
 	chosenIc = { ...chosenIc, [String(index)]: value };
+	if (index in assignNotes) {
+		const next = { ...assignNotes };
+		delete next[index];
+		assignNotes = next;
+	}
 }
 
 async function assignAs(mark: DetectMark, ic: string) {
-	if (assignBusy || ic.trim().length === 0) return;
+	if (assignBusyIndex !== null || ic.trim().length === 0) return;
 	const gen = ++assignGen;
-	assignBusy = true;
+	assignBusyIndex = mark.index;
+	if (mark.index in assignNotes) {
+		const next = { ...assignNotes };
+		delete next[mark.index];
+		assignNotes = next;
+	}
 	try {
 		const result = await invoke<{ message?: unknown }>("save_catalogue_crop", {
 			ic,
@@ -1871,12 +1911,19 @@ async function assignAs(mark: DetectMark, ic: string) {
 		const message =
 			typeof result.message === "string" ? result.message.trim() : "";
 		const hit = mark.dinoMatches.find((item) => item.ic === ic);
-		detectNote = message || `Appended ${hit ? dinoMatchLabel(hit) : ic}.`;
+		const text = message || `Appended ${hit ? dinoMatchLabel(hit) : ic}.`;
+		detectNote = text;
+		assignNotes = { ...assignNotes, [mark.index]: { text, error: false } };
 	} catch (err: unknown) {
 		if (closed || gen !== assignGen) return;
-		detectNote = invokeMessage(err, "Could not save the crop.");
+		const errText = invokeMessage(err, "Could not save the crop.");
+		detectNote = errText;
+		assignNotes = {
+			...assignNotes,
+			[mark.index]: { text: errText, error: true },
+		};
 	} finally {
-		if (gen === assignGen) assignBusy = false;
+		if (gen === assignGen) assignBusyIndex = null;
 	}
 }
 
@@ -1959,28 +2006,6 @@ async function saveMarquee() {
 		marqueeNote = invokeMessage(err, "Could not save the crop.");
 	} finally {
 		if (gen === marqueeGen) marqueeBusy = false;
-	}
-}
-
-async function saveReferences() {
-	if (!admin || saveBusy || selected.length === 0) return;
-	const gen = saveGeneration;
-	const indices = selected.slice();
-	saveBusy = true;
-	saveNote = "";
-	try {
-		const message = await invoke<string>("save_detection_references", {
-			indices,
-			replace: false,
-		});
-		if (closed || gen !== saveGeneration) return;
-		saveNote = message.trim() || "Saved.";
-		selected = [];
-	} catch (err: unknown) {
-		if (closed || gen !== saveGeneration) return;
-		saveNote = invokeMessage(err, "Could not save the reference.");
-	} finally {
-		if (gen === saveGeneration) saveBusy = false;
 	}
 }
 
@@ -2152,6 +2177,17 @@ onDestroy(() => {
 			{/if}
 		</div>
 		<div class="flex min-w-0 items-center gap-2">
+			<button
+				type="button"
+				class="inline-flex h-7 shrink-0 items-center border px-2 text-xs font-semibold {referencesOpen
+					? 'border-blue-500 bg-blue-600 text-white'
+					: 'border-neutral-600 bg-neutral-800 text-neutral-100'}"
+				aria-label="References"
+				disabled={snapshotOpen}
+				on:click={openReferences}
+			>
+				References
+			</button>
 			<button
 				type="button"
 				class="inline-flex h-7 shrink-0 items-center border px-2 text-xs font-semibold {measureOn
@@ -2349,19 +2385,6 @@ onDestroy(() => {
 			>
 				{#each detectMarks as mark, markIndex (`${markIndex}:${mark.ic}`)}
 					{@const dims = dimensionMarks(mark)}
-					{#if selected.includes(mark.index)}
-						<rect
-							x={mark.x}
-							y={mark.y}
-							width={mark.w}
-							height={mark.h}
-							fill="none"
-							stroke="#ffffff"
-							stroke-width="5"
-							vector-effect="non-scaling-stroke"
-							pointer-events="none"
-						/>
-					{/if}
 					<rect
 						x={mark.x}
 						y={mark.y}
@@ -2375,7 +2398,6 @@ onDestroy(() => {
 						pointer-events="none"
 						data-detection={mark.ic}
 						data-catalogue-miss={mark.catalogueMiss ? "true" : "false"}
-						data-selected={selected.includes(mark.index) ? "true" : "false"}
 					/>
 					<DimensionMarks marks={dims} />
 					<text
@@ -2414,17 +2436,13 @@ onDestroy(() => {
 			<DetectionsPanel
 				{detectMarks}
 				{admin}
-				{selected}
-				{assignBusy}
-				{saveBusy}
-				{saveNote}
+				{assignBusyIndex}
+				{assignNotes}
 				{selectedMatch}
 				{selectedIc}
-				onToggleMark={toggleMark}
 				onChooseMatch={chooseMatch}
 				onAssignAs={(mark, ic) => void assignAs(mark, ic)}
 				onOpenCatalogueCapture={openCatalogueCapture}
-				onSaveReferences={saveReferences}
 				onClearDetect={clearDetect}
 			/>
 			{#if admin && (marquee || marqueeNote)}
@@ -2547,6 +2565,8 @@ onDestroy(() => {
 		{captureBusy}
 		bind:captureIc
 		{captureNote}
+		{captureSuggestions}
+		{captureSuggestionsBusy}
 		{classNames}
 		onSaveCatalogueCrop={saveCatalogueCrop}
 		onCloseCatalogue={closeCatalogue}
@@ -2568,4 +2588,10 @@ onDestroy(() => {
 		onConfirmSnapshot={confirmSnapshot}
 		onCancelSnapshot={cancelSnapshot}
 	/>
+	{#if referencesOpen}
+		<ReferencesModal
+			epoch={referencesEpoch}
+			on:close={closeReferences}
+		/>
+	{/if}
 </div>
