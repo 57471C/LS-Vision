@@ -179,7 +179,7 @@ fn models_dir(root: &Path) -> PathBuf {
 }
 
 fn default_config() -> Value {
-    serde_json::json!({
+    let mut config = serde_json::json!({
         "source": "json",
         "mssql": {
             "driver": DEFAULT_SQL_DRIVER,
@@ -255,7 +255,12 @@ fn default_config() -> Value {
                 "pixelFormat": "RGB8"
             }
         }
-    })
+    });
+    config["marker"] = serde_json::json!({
+        "baseUrl": "http://marker:8080",
+        "key": ""
+    });
+    config
 }
 
 fn read_json_object(path: &Path, label: &str) -> Result<Option<Value>, String> {
@@ -419,7 +424,7 @@ fn save_merged(root: &Path, config: Value) -> Result<Value, String> {
     Ok(merged)
 }
 
-fn clean_model_name(raw: &str) -> Option<String> {
+pub(crate) fn clean_model_name(raw: &str) -> Option<String> {
     let name = raw.trim();
     if name.is_empty() || name.len() > MAX_MODEL_NAME {
         return None;
@@ -540,7 +545,7 @@ pub(crate) fn configured_model_name(root: &Path) -> Result<String, String> {
     Ok(active_name(stored, &files))
 }
 
-fn store_active_model(root: &Path, models: &Path, filename: &str) -> Result<ActiveModel, String> {
+pub(crate) fn store_active_model(root: &Path, models: &Path, filename: &str) -> Result<ActiveModel, String> {
     let files = list_model_files(models)?;
     let model = select_model_name(filename, &files)?;
     let mut document = load_document(root)?;
@@ -600,7 +605,7 @@ fn onnx_model_header(header: &[u8]) -> bool {
         && matches!(header[2], 0x12 | 0x1A | 0x22 | 0x28 | 0x32 | 0x3A)
 }
 
-fn looks_like_onnx_model(path: &Path) -> Result<(), String> {
+pub(crate) fn looks_like_onnx_model(path: &Path) -> Result<(), String> {
     let mut file =
         fs::File::open(path).map_err(|_| "Could not read the selected file.".to_string())?;
     let mut header = [0u8; 8];
@@ -650,7 +655,7 @@ fn copy_model_file(dir: &Path, source: &Path, dest_name: &str) -> Result<(), Str
     Ok(())
 }
 
-fn replace_model_file(partial: &Path, dest: &Path) -> Result<(), String> {
+pub(crate) fn replace_model_file(partial: &Path, dest: &Path) -> Result<(), String> {
     let backup_name = dest
         .file_name()
         .and_then(|name| name.to_str())
