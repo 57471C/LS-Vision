@@ -11,6 +11,7 @@ import PreviewControlBar from "$lib/camera-preview/PreviewControlBar.svelte";
 import PreviewModals from "$lib/camera-preview/PreviewModals.svelte";
 import {
 	assignActiveCamera,
+	readCameraExposureGain,
 	readUvcSettings,
 	retainCameraSettings,
 	settingsForCamera,
@@ -67,6 +68,8 @@ type PreviewBody = {
 	height?: number;
 	format?: string;
 	fps?: number | null;
+	warning?: string | null;
+	pylonSettings?: unknown;
 };
 
 type TrainingSuggestion = {
@@ -371,7 +374,9 @@ let focusEpoch = 0;
 let focusChain: Promise<void> = Promise.resolve();
 let exposureAbsolute = 156;
 let gain = 0;
+let savingControls = false;
 let controlNotice = "";
+let controlSaved = "";
 let closed = false;
 
 function objectField(value: unknown): Record<string, unknown> {
@@ -443,17 +448,20 @@ async function applyStoredFocus(cameraIndex: number) {
 	const loadId = ++focusLoadId;
 	let stored: number | null = null;
 	let uvc: UvcSettings = readUvcSettings(null);
+	let savedControls = readCameraExposureGain(null, cameraIndex);
 	try {
 		const config = await invoke<{ camera?: unknown }>("load_local_config");
 		stored = readStoredFocus(config.camera, cameraIndex);
 		uvc = readUvcSettings(config.camera);
+		savedControls = readCameraExposureGain(config.camera, cameraIndex);
 	} catch {
 		stored = null;
 	}
 	if (closed || loadId !== focusLoadId || cameraIndex !== index) return;
-	exposureAbsolute = uvc.exposureAbsolute;
-	gain = uvc.gain;
+	exposureAbsolute = savedControls.exposureAbsolute;
+	gain = savedControls.gain;
 	controlNotice = "";
+	controlSaved = "";
 	focusNotice = "";
 	if (stored !== null) {
 		focus = stored;
@@ -467,8 +475,8 @@ async function applyStoredFocus(cameraIndex: number) {
 		focus = 50;
 		focusStatus = "Autofocus";
 	}
-	sendExposure(cameraIndex, uvc.exposureAbsolute);
-	sendGain(cameraIndex, uvc.gain);
+	sendExposure(cameraIndex, savedControls.exposureAbsolute);
+	sendGain(cameraIndex, savedControls.gain);
 }
 
 function sendExposure(cameraIndex: number, value: number) {
@@ -478,6 +486,7 @@ function sendExposure(cameraIndex: number, value: number) {
 			const body = await invoke<PreviewBody>("set_camera_exposure", {
 				index: cameraIndex,
 				exposureAbsolute: value,
+				persist: false,
 			});
 			if (closed || cameraIndex !== index || exposureAbsolute !== value) return;
 			if (body.status === "fail") {
@@ -501,6 +510,7 @@ function sendGain(cameraIndex: number, value: number) {
 			const body = await invoke<PreviewBody>("set_camera_gain", {
 				index: cameraIndex,
 				gain: value,
+				persist: false,
 			});
 			if (closed || cameraIndex !== index || gain !== value) return;
 			if (body.status === "fail") {
@@ -517,13 +527,29 @@ function sendGain(cameraIndex: number, value: number) {
 	);
 }
 
+function onExposureInput(event: Event) {
+	const raw = Number((event.currentTarget as HTMLInputElement).value);
+	if (!Number.isInteger(raw) || raw < -13 || raw > 20000 || snapshotOpen)
+		return;
+	exposureAbsolute = raw;
+	controlSaved = "";
+}
+
 function onExposureChange(event: Event) {
 	const raw = Number((event.currentTarget as HTMLInputElement).value);
 	if (!Number.isInteger(raw) || raw < -13 || raw > 20000 || snapshotOpen)
 		return;
 	exposureAbsolute = raw;
 	controlNotice = "";
+	controlSaved = "";
 	sendExposure(index, raw);
+}
+
+function onGainInput(event: Event) {
+	const raw = Number((event.currentTarget as HTMLInputElement).value);
+	if (!Number.isInteger(raw) || raw < 0 || raw > 255 || snapshotOpen) return;
+	gain = raw;
+	controlSaved = "";
 }
 
 function onGainChange(event: Event) {
@@ -531,7 +557,66 @@ function onGainChange(event: Event) {
 	if (!Number.isInteger(raw) || raw < 0 || raw > 255 || snapshotOpen) return;
 	gain = raw;
 	controlNotice = "";
+	controlSaved = "";
 	sendGain(index, raw);
+}
+
+function saveControls() {
+	if (snapshotOpen || savingControls) return;
+	if (
+		!Number.isInteger(exposureAbsolute) ||
+		exposureAbsolute < -13 ||
+		exposureAbsolute > 20000
+	) {
+		controlNotice = "Exposure must be from -13 to 20000.";
+		return;
+	}
+	if (!Number.isFinite(gain) || gain < 0 || gain > 255) {
+		controlNotice = "Gain must be from 0 to 255.";
+		return;
+	}
+	const cameraIndex = index;
+	const nextExposure = exposureAbsolute;
+	const nextGain = gain;
+	savingControls = true;
+	controlNotice = "";
+	controlSaved = "";
+	const run = focusChain.then(async () => {
+		try {
+			const body = await invoke<PreviewBody>("save_camera_exposure_gain", {
+				index: cameraIndex,
+				exposureAbsolute: nextExposure,
+				gain: nextGain,
+			});
+			if (closed) return;
+			if (body.status === "fail") {
+				controlNotice = body.message || "Could not save gain and exposure.";
+				return;
+			}
+			controlSaved = "Saved.";
+			if (typeof body.warning === "string" && body.warning.trim()) {
+				controlNotice = body.warning.trim();
+			}
+			const channel = new BroadcastChannel(PREVIEW_CHANNEL);
+			channel.postMessage({
+				index: cameraIndex,
+				exposureAbsolute: nextExposure,
+				gain: nextGain,
+				...(body.pylonSettings ? { pylonSettings: body.pylonSettings } : {}),
+			});
+			channel.close();
+		} catch (err: unknown) {
+			if (!closed) {
+				controlNotice = invokeMessage(err, "Could not save gain and exposure.");
+			}
+		} finally {
+			if (!closed) savingControls = false;
+		}
+	});
+	focusChain = run.then(
+		() => undefined,
+		() => undefined,
+	);
 }
 
 function onAutoFocus() {
@@ -2316,7 +2401,9 @@ onDestroy(() => {
 			{snapshotOpen}
 			{exposureAbsolute}
 			{gain}
+			{savingControls}
 			{controlNotice}
+			{controlSaved}
 			{fullRes}
 			{focus}
 			{focusStatus}
@@ -2328,8 +2415,11 @@ onDestroy(() => {
 			onPointerDown={onBarPointerDown}
 			onFocusIn={onBarFocusIn}
 			onFocusOut={onBarFocusOut}
+			onExposureInput={onExposureInput}
 			onExposureChange={onExposureChange}
+			onGainInput={onGainInput}
 			onGainChange={onGainChange}
+			onSaveControls={saveControls}
 			onFullResChange={setFullRes}
 			onFocusInput={onFocusInput}
 			onAutoFocus={onAutoFocus}

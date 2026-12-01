@@ -6,7 +6,9 @@ export let barVisible = false;
 export let snapshotOpen = false;
 export let exposureAbsolute = 156;
 export let gain = 0;
+export let savingControls = false;
 export let controlNotice = "";
+export let controlSaved = "";
 export let fullRes = false;
 export let focus = 50;
 export let focusStatus = "";
@@ -19,8 +21,11 @@ export let detectNote = "";
 export let onPointerDown: () => void;
 export let onFocusIn: () => void;
 export let onFocusOut: (event: FocusEvent) => void;
+export let onExposureInput: (event: Event) => void;
 export let onExposureChange: (event: Event) => void;
+export let onGainInput: (event: Event) => void;
 export let onGainChange: (event: Event) => void;
+export let onSaveControls: () => void;
 export let onFullResChange: (next: boolean) => void;
 export let onFocusInput: (event: Event) => void;
 export let onAutoFocus: () => void;
@@ -52,6 +57,7 @@ export let onDetect: () => void;
 				value={exposureAbsolute}
 				aria-label="Exposure"
 				disabled={snapshotOpen}
+				on:input={onExposureInput}
 				on:change={onExposureChange}
 			/>
 		</label>
@@ -70,11 +76,22 @@ export let onDetect: () => void;
 				value={gain}
 				aria-label="Gain"
 				disabled={snapshotOpen}
+				on:input={onGainInput}
 				on:change={onGainChange}
 			/>
 		</label>
+		<button
+			type="button"
+			class="shrink-0 border border-neutral-500 bg-neutral-800 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-100 hover:bg-neutral-700 disabled:opacity-50"
+			disabled={snapshotOpen || savingControls}
+			on:click={onSaveControls}
+		>
+			{savingControls ? "Saving..." : "Save"}
+		</button>
 		{#if controlNotice}
 			<span class="min-w-0 truncate text-xs text-amber-300" title={controlNotice}>{controlNotice}</span>
+		{:else if controlSaved}
+			<span class="shrink-0 text-xs text-emerald-300">{controlSaved}</span>
 		{/if}
 		<div
 			class="ml-auto inline-flex shrink-0 border border-neutral-600 bg-neutral-900"

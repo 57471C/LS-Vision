@@ -233,6 +233,7 @@ let cameraFocus = 50;
 let focusAuto = false;
 let cameraBrightness = 50;
 let cameraContrast = 50;
+let cameraRotate180 = false;
 let savedCamera: {
 	index: number;
 	resolution: string;
@@ -240,6 +241,7 @@ let savedCamera: {
 	focus: number | null;
 	brightness: number;
 	contrast: number;
+	rotate180: boolean;
 } = {
 	index: 0,
 	resolution: "",
@@ -247,6 +249,7 @@ let savedCamera: {
 	focus: 50,
 	brightness: 50,
 	contrast: 50,
+	rotate180: false,
 };
 let focusText = "50";
 let brightnessText = "50";
@@ -2383,6 +2386,7 @@ function cameraSettingsBody() {
 		focus: focusAuto ? null : cameraFocus,
 		brightness: cameraBrightness,
 		contrast: cameraContrast,
+		rotate180: cameraRotate180,
 	};
 }
 
@@ -2522,6 +2526,7 @@ async function postCameraSettings(
 		focus: body.focus,
 		brightness: body.brightness,
 		contrast: body.contrast,
+		rotate180: body.rotate180,
 		scale: existing.scale,
 	};
 	// Save belongs to the camera on the form when Save was clicked. A later
@@ -2573,6 +2578,7 @@ function rememberSaved() {
 		focus: focusAuto ? null : cameraFocus,
 		brightness: cameraBrightness,
 		contrast: cameraContrast,
+		rotate180: cameraRotate180,
 	};
 }
 
@@ -2588,6 +2594,7 @@ function showCamera(next: {
 	focus: number | null;
 	brightness: number;
 	contrast: number;
+	rotate180?: boolean;
 }) {
 	cameraIndex = next.index;
 	cameraResolution = isModeId(next.resolution) ? next.resolution : "";
@@ -2596,6 +2603,7 @@ function showCamera(next: {
 	cameraFocus = next.focus === null ? 50 : clampLevel(next.focus);
 	cameraBrightness = clampLevel(next.brightness);
 	cameraContrast = clampLevel(next.contrast);
+	cameraRotate180 = next.rotate180 === true;
 	rememberLevels();
 	if (!cameraChoices.includes(cameraIndex)) {
 		cameraChoices = [...cameraChoices, cameraIndex].sort(
@@ -2630,9 +2638,11 @@ function resetCamera() {
 		focus: 50,
 		brightness: 50,
 		contrast: 50,
+		rotate180: false,
 	});
 	void persistResolution(cameraResolution);
 	void persistDisplayFps(cameraDisplayFps);
+	void persistRotate180(false);
 	if (cameraType === "pylon") {
 		void persistCameraDriver(cameraType, defaultPylonSettings()).then(() =>
 			applyPylonLive(defaultPylonSettings()),
@@ -2643,9 +2653,11 @@ function resetCamera() {
 
 function cancelCameraEdits() {
 	const typeChanged = cameraType !== savedCameraType;
+	const rotateChanged = cameraRotate180 !== savedCamera.rotate180;
 	cameraType = savedCameraType;
 	showPylon(savedPylon);
 	showCamera(savedCamera);
+	if (rotateChanged) void persistRotate180(savedCamera.rotate180);
 	if (typeChanged || cameraType === "pylon") {
 		void persistCameraDriver(savedCameraType, savedPylon).then(() =>
 			applyPylonLive(savedPylon),
@@ -2661,6 +2673,7 @@ function applyCamera(data: {
 	focus?: unknown;
 	brightness?: unknown;
 	contrast?: unknown;
+	rotate180?: unknown;
 }) {
 	const index = Number(data.index);
 	if (Number.isInteger(index) && index >= 0 && index <= 32) cameraIndex = index;
@@ -2672,6 +2685,7 @@ function applyCamera(data: {
 	cameraFocus = parsedFocus ?? 50;
 	cameraBrightness = levelValue(data.brightness) ?? 50;
 	cameraContrast = levelValue(data.contrast) ?? 50;
+	cameraRotate180 = data.rotate180 === true;
 	rememberLevels();
 	if (!cameraChoices.includes(cameraIndex)) {
 		cameraChoices = [...cameraChoices, cameraIndex].sort(
@@ -2785,6 +2799,7 @@ function cameraRecord(
 	patch: Partial<{
 		resolution: string;
 		displayFps: number;
+		rotate180: boolean;
 	}>,
 ): CameraSettings {
 	rememberActiveCamera(document);
@@ -2795,6 +2810,9 @@ function cameraRecord(
 	if (patch.displayFps !== undefined) {
 		record.displayFps = readDisplayFps(patch.displayFps);
 	}
+	if (patch.rotate180 !== undefined) {
+		record.rotate180 = patch.rotate180 === true;
+	}
 	return record;
 }
 
@@ -2803,6 +2821,7 @@ function stageCameraPatch(
 	patch: Partial<{
 		resolution: string;
 		displayFps: number;
+		rotate180: boolean;
 	}>,
 ) {
 	const draft = copyCameraFile();
@@ -2819,6 +2838,7 @@ async function persistCamera(
 	patch: Partial<{
 		resolution: string;
 		displayFps: number;
+		rotate180: boolean;
 	}>,
 ) {
 	stageCameraPatch(index, patch);
@@ -2840,6 +2860,7 @@ async function persistCamera(
 			index,
 			resolution: record.resolution,
 			displayFps: record.displayFps,
+			rotate180: record.rotate180,
 		};
 	});
 }
@@ -2852,10 +2873,18 @@ async function persistDisplayFps(displayFps: number) {
 	await persistCamera(Number(cameraIndex), { displayFps });
 }
 
+async function persistRotate180(rotate180: boolean) {
+	await persistCamera(Number(cameraIndex), { rotate180 });
+}
+
 function onDisplayFpsChange() {
 	cameraDisplayFps = readDisplayFps(cameraDisplayFps);
 	postPreviewIndex(Number(cameraIndex));
 	void persistDisplayFps(cameraDisplayFps);
+}
+
+function onRotate180Change() {
+	void persistRotate180(cameraRotate180);
 }
 
 async function loadCameraModes() {
@@ -2957,12 +2986,46 @@ function patchCameraFocus(
 			contrast: camera.contrast,
 		};
 		if (Object.hasOwn(camera, "scale")) record.scale = camera.scale;
+		if (Object.hasOwn(camera, "rotate180"))
+			record.rotate180 = camera.rotate180 === true;
 		byIndex[key] = record;
 	} else {
 		byIndex[key] = { focus: nextFocus };
 	}
 	if (Number(camera.index) === nextIndex) camera.focus = nextFocus;
 	camera.byIndex = byIndex;
+	document.camera = camera;
+}
+
+function patchCameraExposureGain(
+	document: Record<string, unknown>,
+	targetIndex: number,
+	exposureAbsolute: number,
+	gainValue: number,
+	pylonUpdate: unknown,
+) {
+	const camera = objectField(document.camera);
+	const byIndex = objectField(camera.byIndex);
+	const key = String(targetIndex);
+	const record = Object.hasOwn(byIndex, key) ? objectField(byIndex[key]) : {};
+	record.exposureAbsolute = exposureAbsolute;
+	record.gain = gainValue;
+	byIndex[key] = record;
+	camera.byIndex = byIndex;
+	const pylonObj = objectField(pylonUpdate);
+	if (Object.keys(pylonObj).length > 0) {
+		const nextPylon = {
+			...objectField(camera.pylonSettings),
+			...pylonObj,
+		};
+		camera.pylonSettings = nextPylon;
+	} else {
+		const nextUvc = objectField(camera.uvcSettings);
+		nextUvc.autoExposure = false;
+		nextUvc.exposureAbsolute = exposureAbsolute;
+		nextUvc.gain = gainValue;
+		camera.uvcSettings = nextUvc;
+	}
 	document.camera = camera;
 }
 
@@ -2974,9 +3037,58 @@ function postPreviewAdmin() {
 
 function onPreviewMessage(event: MessageEvent) {
 	onPreviewFocus(event);
+	onPreviewControls(event);
 	const data = event.data;
 	if (!data || typeof data !== "object" || data.ready !== true) return;
 	postPreviewAdmin();
+}
+
+function onPreviewControls(event: MessageEvent) {
+	const data = event.data;
+	if (
+		!data ||
+		typeof data !== "object" ||
+		!("exposureAbsolute" in data) ||
+		!("gain" in data)
+	)
+		return;
+	const payload = data as {
+		index?: unknown;
+		exposureAbsolute?: unknown;
+		gain?: unknown;
+		pylonSettings?: unknown;
+	};
+	const targetIndex = Number(payload.index);
+	const nextExp = Number(payload.exposureAbsolute);
+	const nextGain = Number(payload.gain);
+	if (
+		!Number.isInteger(targetIndex) ||
+		!Number.isInteger(nextExp) ||
+		!Number.isFinite(nextGain)
+	)
+		return;
+	const draft = copyCameraFile();
+	if (draft) {
+		patchCameraExposureGain(
+			draft,
+			targetIndex,
+			nextExp,
+			nextGain,
+			payload.pylonSettings,
+		);
+		cameraFile = draft;
+		cameraFileVersion += 1;
+	}
+	if (payload.pylonSettings && typeof payload.pylonSettings === "object") {
+		const updated = readPylonSettings({
+			pylonSettings: {
+				...currentPylonSettings(),
+				...(payload.pylonSettings as Record<string, unknown>),
+			},
+		});
+		showPylon(updated);
+		savedPylon = updated;
+	}
 }
 
 function onPreviewFocus(event: MessageEvent) {
@@ -3469,6 +3581,15 @@ onDestroy(() => {
 								<p class="text-sm text-neutral-400">
 									The preview canvas aims for this rate. The next frame is requested after the previous one is drawn.
 								</p>
+								<label class="flex items-center gap-3 text-sm font-medium text-neutral-100">
+									<input
+										type="checkbox"
+										class="h-4 w-4 accent-blue-500"
+										bind:checked={cameraRotate180}
+										on:change={onRotate180Change}
+									/>
+									Rotate 180°
+								</label>
 								<div class="divide-y divide-neutral-800 border-y border-neutral-800">
 									<div class="flex items-center gap-3 py-1">
 										<span class="flex w-36 shrink-0 items-center gap-2 text-sm font-medium normal-case tracking-normal text-neutral-100">

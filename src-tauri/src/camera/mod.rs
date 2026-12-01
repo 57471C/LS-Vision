@@ -24,7 +24,7 @@
 //! compile-time Pylon SDK linking) and implements [`InspectionCamera`].
 //! Brightness and contrast are stored by Settings and are not applied here.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
@@ -234,9 +234,15 @@ mod pixels;
 mod pylon;
 
 pub use pylon::PylonBackend;
-use pixels::{encode_full_preview, encode_preview, rgb_frame, rgb_preview_frame};
+use pixels::{
+    encode_full_preview_oriented, encode_preview_oriented, rgb_frame, rgb_preview_frame,
+    rotate_rgb_180,
+};
 #[cfg(test)]
-use pixels::{encode_frame, nv12_to_rgb, preview_size, scale_nv12, yuy2_to_rgb};
+use pixels::{
+    encode_frame, encode_full_preview, encode_preview, nv12_to_rgb, preview_size,
+    rotate_nv12_180, scale_nv12, yuy2_to_rgb,
+};
 use pylon::{exposure_config_to_us, handle_pylon_job};
 #[cfg(test)]
 use pylon::pylon_buffer_to_rgb;
@@ -522,12 +528,12 @@ pub(crate) fn grab_live_rgb(
     index: Option<u32>,
     preview_res: bool,
 ) -> Result<crate::frame::RawFrame, String> {
-    let index = index.unwrap_or_else(saved_index);
-    if index > 32 {
+    let cam_index = index.unwrap_or_else(saved_index);
+    if cam_index > 32 {
         return Err("Camera index must be from 0 to 32.".to_string());
     }
-    let frame = fetch_frame(index, true)?;
-    let (data, width, height) = use_frame(
+    let frame = fetch_frame(cam_index, true)?;
+    let (mut data, width, height) = use_frame(
         &frame,
         if preview_res {
             rgb_preview_frame
@@ -535,6 +541,9 @@ pub(crate) fn grab_live_rgb(
             rgb_frame
         },
     )?;
+    if rotate_180_for(cam_index) {
+        rotate_rgb_180(&mut data);
+    }
     Ok(crate::frame::RawFrame {
         width,
         height,
@@ -550,18 +559,25 @@ fn store_still(
     index: Option<u32>,
     latest: &Mutex<Option<crate::frame::RawFrame>>,
 ) -> Result<Value, String> {
-    let frame = match command_frame(index, true) {
+    let cam_index = index.unwrap_or_else(saved_index);
+    let frame = match command_frame(Some(cam_index), true) {
         FrameFetch::Ready(frame) => frame,
         FrameFetch::Done(response) => return response,
     };
+    let rotate = rotate_180_for(cam_index);
     let raw = match use_frame(&frame, rgb_frame) {
-        Ok((data, width, height)) => crate::frame::RawFrame {
-            width,
-            height,
-            channels: 3,
-            data,
-            timestamp_ms: timestamp_ms(),
-        },
+        Ok((mut data, width, height)) => {
+            if rotate {
+                rotate_rgb_180(&mut data);
+            }
+            crate::frame::RawFrame {
+                width,
+                height,
+                channels: 3,
+                data,
+                timestamp_ms: timestamp_ms(),
+            }
+        }
         Err(message) => return Ok(fail(&message)),
     };
     let body = json!({
@@ -596,16 +612,20 @@ fn test_latest() -> &'static Mutex<Option<crate::frame::RawFrame>> {
 /// mode is unchanged, so a later `capture_snapshot` is still the full selected resolution.
 #[tauri::command]
 pub fn capture_preview(index: Option<u32>, full_res: Option<bool>) -> Result<Value, String> {
-    let frame = match command_frame(index, false) {
+    let cam_index = index.unwrap_or_else(saved_index);
+    let frame = match command_frame(Some(cam_index), false) {
         FrameFetch::Ready(frame) => frame,
         FrameFetch::Done(response) => return response,
     };
-    let encode = if full_res.unwrap_or(false) {
-        encode_full_preview
-    } else {
-        encode_preview
-    };
-    match use_frame(&frame, encode) {
+    let rotate = rotate_180_for(cam_index);
+    let full = full_res.unwrap_or(false);
+    match use_frame(&frame, |bytes, mode| {
+        if full {
+            encode_full_preview_oriented(bytes, mode, rotate)
+        } else {
+            encode_preview_oriented(bytes, mode, rotate)
+        }
+    }) {
         Ok((jpeg, preview_width, preview_height)) => {
             let mut body = snapshot_body(&frame, &jpeg, frame.width, frame.height);
             if let Some(object) = body.as_object_mut() {
@@ -665,7 +685,11 @@ pub fn set_camera_autofocus(index: Option<u32>) -> Result<Value, String> {
 /// Manual exposure on the open camera. The saved value stays the UVC
 /// absolute number. `applied` is the value the device accepted.
 #[tauri::command]
-pub fn set_camera_exposure(index: Option<u32>, exposure_absolute: i32) -> Result<Value, String> {
+pub fn set_camera_exposure(
+    index: Option<u32>,
+    exposure_absolute: i32,
+    persist: Option<bool>,
+) -> Result<Value, String> {
     let index = index.unwrap_or_else(saved_index);
     if index > 32 {
         return Ok(fail("Camera index must be from 0 to 32."));
@@ -673,20 +697,23 @@ pub fn set_camera_exposure(index: Option<u32>, exposure_absolute: i32) -> Result
     if !(-13..=20_000).contains(&exposure_absolute) {
         return Ok(fail("Exposure must be from -13 to 20000."));
     }
+    let persist = persist.unwrap_or(true);
     let driver = loaded_driver();
     if driver.kind == CameraDriverKind::Pylon {
         let applied = match apply_exposure(index, false, exposure_absolute) {
             Ok(applied) => applied,
             Err(message) => return Ok(fail(&message)),
         };
-        let exposure_us = exposure_config_to_us(&ExposureConfig {
-            auto: false,
-            absolute: exposure_absolute,
-        }) as f32;
-        if let Err(message) = remember_pylon(|settings| {
-            settings.insert("exposureTimeUs".to_string(), json!(exposure_us));
-        }) {
-            return Ok(fail(&message));
+        if persist {
+            let exposure_us = exposure_config_to_us(&ExposureConfig {
+                auto: false,
+                absolute: exposure_absolute,
+            }) as f32;
+            if let Err(message) = remember_pylon(|settings| {
+                settings.insert("exposureTimeUs".to_string(), json!(exposure_us));
+            }) {
+                return Ok(fail(&message));
+            }
         }
         return Ok(json!({
             "status": "pass",
@@ -703,7 +730,7 @@ pub fn set_camera_exposure(index: Option<u32>, exposure_absolute: i32) -> Result
     }) {
         return Ok(fail(error.as_str()));
     }
-    if let Err(message) = remember_uvc_exposure(exposure_absolute) {
+    if persist && let Err(message) = remember_uvc_exposure(exposure_absolute) {
         return Ok(fail(&message));
     }
     Ok(json!({
@@ -717,7 +744,11 @@ pub fn set_camera_exposure(index: Option<u32>, exposure_absolute: i32) -> Result
 
 /// Manual gain on the open camera. The number is the UVC gain control.
 #[tauri::command]
-pub fn set_camera_gain(index: Option<u32>, gain: f32) -> Result<Value, String> {
+pub fn set_camera_gain(
+    index: Option<u32>,
+    gain: f32,
+    persist: Option<bool>,
+) -> Result<Value, String> {
     let index = index.unwrap_or_else(saved_index);
     if index > 32 {
         return Ok(fail("Camera index must be from 0 to 32."));
@@ -725,6 +756,7 @@ pub fn set_camera_gain(index: Option<u32>, gain: f32) -> Result<Value, String> {
     if !gain.is_finite() || !(0.0..=255.0).contains(&gain) {
         return Ok(fail("Gain must be from 0 to 255."));
     }
+    let persist = persist.unwrap_or(true);
     let driver = loaded_driver();
     if driver.kind == CameraDriverKind::Pylon {
         let gain_db = gain.clamp(0.0, 48.0);
@@ -732,9 +764,11 @@ pub fn set_camera_gain(index: Option<u32>, gain: f32) -> Result<Value, String> {
             Ok(applied) => applied,
             Err(message) => return Ok(fail(&message)),
         };
-        if let Err(message) = remember_pylon(|settings| {
-            settings.insert("gainDb".to_string(), json!(gain_db));
-        }) {
+        if persist
+            && let Err(message) = remember_pylon(|settings| {
+                settings.insert("gainDb".to_string(), json!(gain_db));
+            })
+        {
             return Ok(fail(&message));
         }
         return Ok(json!({
@@ -748,7 +782,7 @@ pub fn set_camera_gain(index: Option<u32>, gain: f32) -> Result<Value, String> {
     if let Err(error) = backend.set_gain(gain) {
         return Ok(fail(error.as_str()));
     }
-    if let Err(message) = remember_uvc_gain(gain) {
+    if persist && let Err(message) = remember_uvc_gain(gain) {
         return Ok(fail(&message));
     }
     Ok(json!({
@@ -756,6 +790,95 @@ pub fn set_camera_gain(index: Option<u32>, gain: f32) -> Result<Value, String> {
         "index": index,
         "gain": json_gain(gain),
         "applied": backend.applied(),
+    }))
+}
+
+/// Persist `exposure_absolute` and `gain` for `index` and reapply both to the open device.
+#[tauri::command]
+pub fn save_camera_exposure_gain(
+    index: Option<u32>,
+    exposure_absolute: i32,
+    gain: f32,
+) -> Result<Value, String> {
+    let index = index.unwrap_or_else(saved_index);
+    if index > 32 {
+        return Ok(fail("Camera index must be from 0 to 32."));
+    }
+    if !(-13..=20_000).contains(&exposure_absolute) {
+        return Ok(fail("Exposure must be from -13 to 20000."));
+    }
+    if !gain.is_finite() || !(0.0..=255.0).contains(&gain) {
+        return Ok(fail("Gain must be from 0 to 255."));
+    }
+    let driver = loaded_driver();
+    let is_pylon = driver.kind == CameraDriverKind::Pylon;
+    if let Err(message) = remember_exposure_gain(index, exposure_absolute, gain, is_pylon) {
+        return Ok(fail(&message));
+    }
+    let mut warnings = Vec::new();
+    let (applied_exposure, applied_gain, pylon_settings) = if is_pylon {
+        let applied_exp = match apply_exposure(index, false, exposure_absolute) {
+            Ok(value) => Some(value),
+            Err(message) => {
+                warnings.push(message);
+                None
+            }
+        };
+        let gain_db = gain.clamp(0.0, 48.0);
+        let applied_g = match apply_gain(index, gain_db) {
+            Ok(value) => Some(value),
+            Err(message) => {
+                warnings.push(message);
+                None
+            }
+        };
+        let exposure_us = exposure_config_to_us(&ExposureConfig {
+            auto: false,
+            absolute: exposure_absolute,
+        }) as f32;
+        (
+            applied_exp,
+            applied_g,
+            Some(json!({
+                "exposureTimeUs": exposure_us,
+                "gainDb": gain_db,
+            })),
+        )
+    } else {
+        let mut backend = UvcBackend::new(index, driver.uvc);
+        let applied_exp = match backend.set_exposure(&ExposureConfig {
+            auto: false,
+            absolute: exposure_absolute,
+        }) {
+            Ok(()) => backend.applied(),
+            Err(error) => {
+                warnings.push(error.0);
+                None
+            }
+        };
+        let applied_g = match backend.set_gain(gain) {
+            Ok(()) => backend.applied(),
+            Err(error) => {
+                warnings.push(error.0);
+                None
+            }
+        };
+        (applied_exp, applied_g, None)
+    };
+    let warning = if warnings.is_empty() {
+        Value::Null
+    } else {
+        json!(warnings.join(" "))
+    };
+    Ok(json!({
+        "status": "pass",
+        "index": index,
+        "exposureAbsolute": exposure_absolute,
+        "gain": json_gain(gain),
+        "appliedExposure": applied_exposure,
+        "appliedGain": applied_gain,
+        "pylonSettings": pylon_settings,
+        "warning": warning,
     }))
 }
 
@@ -1107,10 +1230,35 @@ pub fn load_camera_driver(camera: &Value) -> LoadedCameraDriver {
         Some("pylon") => CameraDriverKind::Pylon,
         _ => CameraDriverKind::Uvc,
     };
+    let device_index = camera_device_index(camera);
+    let mut uvc = read_uvc_settings(camera.get("uvcSettings"));
+    if let Some(record) = camera
+        .get("byIndex")
+        .and_then(Value::as_object)
+        .and_then(|by_index| by_index.get(&device_index.to_string()))
+        .and_then(Value::as_object)
+    {
+        if let Some(exp) = record
+            .get("exposureAbsolute")
+            .and_then(Value::as_i64)
+            .and_then(|value| i32::try_from(value).ok())
+            .filter(|value| (-13..=20_000).contains(value))
+        {
+            uvc.auto_exposure = false;
+            uvc.exposure_absolute = exp;
+        }
+        if let Some(gain) = record
+            .get("gain")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && (0.0..=255.0).contains(value))
+        {
+            uvc.gain = gain as f32;
+        }
+    }
     LoadedCameraDriver {
         kind,
-        device_index: camera_device_index(camera),
-        uvc: read_uvc_settings(camera.get("uvcSettings")),
+        device_index,
+        uvc,
         pylon: read_pylon_settings(camera.get("pylonSettings")),
     }
 }
@@ -1456,6 +1604,213 @@ fn focus_device_value(percent: u32, min: i32, max: i32, step: i32) -> i32 {
     aligned.min(aligned_max) as i32
 }
 
+struct RotateCache {
+    by_index: HashMap<u32, bool>,
+    active: Option<(u32, bool)>,
+}
+
+static ROTATE_CACHE: OnceLock<Mutex<Option<RotateCache>>> = OnceLock::new();
+
+fn rotate_cache() -> &'static Mutex<Option<RotateCache>> {
+    ROTATE_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub(crate) fn invalidate_rotate_cache() {
+    *lock(rotate_cache()) = None;
+}
+
+/// A boolean in `byIndex` wins; missing means follow top-level `rotate180` if active, else false.
+fn stored_rotate180(camera: &Value, index: u32) -> bool {
+    let Some(camera) = camera.as_object() else {
+        return false;
+    };
+    if let Some(by_index) = camera.get("byIndex").and_then(Value::as_object)
+        && let Some(record) = by_index.get(&index.to_string())
+    {
+        return record
+            .get("rotate180")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    }
+    let active = camera
+        .get("index")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok());
+    if active == Some(index) {
+        return camera
+            .get("rotate180")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    }
+    false
+}
+
+fn rotate_180_for(index: u32) -> bool {
+    {
+        let guard = lock(rotate_cache());
+        if let Some(cache) = guard.as_ref() {
+            if let Some(&flag) = cache.by_index.get(&index) {
+                return flag;
+            }
+            if let Some((active_idx, flag)) = cache.active
+                && active_idx == index
+            {
+                return flag;
+            }
+            return false;
+        }
+    }
+    let Ok(root) = local_config::project_root() else {
+        return false;
+    };
+    let Ok(config) = local_config::load_document(&root) else {
+        return false;
+    };
+    let Some(camera) = config.get("camera") else {
+        return false;
+    };
+    let mut by_index_map = HashMap::new();
+    if let Some(by_index) = camera.get("byIndex").and_then(Value::as_object) {
+        for (key, record) in by_index {
+            if let Ok(cam_idx) = key.parse::<u32>() {
+                let flag = record
+                    .get("rotate180")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                by_index_map.insert(cam_idx, flag);
+            }
+        }
+    }
+    let active = camera
+        .get("index")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .map(|active_idx| {
+            let flag = camera
+                .get("rotate180")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            (active_idx, flag)
+        });
+    let result = stored_rotate180(camera, index);
+    *lock(rotate_cache()) = Some(RotateCache {
+        by_index: by_index_map,
+        active,
+    });
+    result
+}
+
+/// Write `exposureAbsolute` and `gain` onto this camera's `byIndex` record and driver settings.
+fn write_exposure_gain(
+    config: &mut Value,
+    index: u32,
+    exposure_absolute: i32,
+    gain: f32,
+    is_pylon: bool,
+) -> Result<(), String> {
+    let Some(root) = config.as_object_mut() else {
+        return Err("Config must be a JSON object.".to_string());
+    };
+    if root.get("camera").is_some_and(|camera| !camera.is_object()) {
+        return Err("Camera settings must be a JSON object.".to_string());
+    }
+    let camera = root
+        .entry("camera")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| "Camera settings must be a JSON object.".to_string())?;
+    let active = camera
+        .get("index")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| *value <= 32);
+    let copied = if active == Some(index) {
+        [
+            "resolution",
+            "displayFps",
+            "focus",
+            "brightness",
+            "contrast",
+            "scale",
+            "rotate180",
+        ]
+        .into_iter()
+        .filter_map(|name| camera.get(name).map(|value| (name, value.clone())))
+        .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let replace_by_index = match camera.get("byIndex") {
+        Some(value) if value.is_null() => true,
+        Some(value) if !value.is_object() => {
+            return Err("Camera byIndex must be a JSON object.".to_string());
+        }
+        _ => false,
+    };
+    if replace_by_index {
+        camera.insert("byIndex".to_string(), json!({}));
+    }
+    let gain_json = json_gain(gain);
+    {
+        let by_index = camera
+            .entry("byIndex")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .expect("byIndex is an object");
+        let key = index.to_string();
+        let entry = match by_index.get_mut(&key) {
+            Some(record) if record.is_object() => record.as_object_mut().expect("record object"),
+            _ => {
+                let mut record = serde_json::Map::new();
+                for (name, value) in copied {
+                    record.insert(name.to_string(), value);
+                }
+                by_index.insert(key.clone(), Value::Object(record));
+                by_index
+                    .get_mut(&key)
+                    .and_then(Value::as_object_mut)
+                    .expect("inserted record object")
+            }
+        };
+        entry.insert("exposureAbsolute".to_string(), json!(exposure_absolute));
+        entry.insert("gain".to_string(), gain_json.clone());
+    }
+    if is_pylon {
+        let _ = uvc_object_mut(camera);
+        let pylon = camera
+            .entry("pylonSettings")
+            .or_insert_with(default_pylon_value);
+        if !pylon.is_object() {
+            *pylon = default_pylon_value();
+        }
+        let pylon = pylon.as_object_mut().expect("pylon settings");
+        let exposure_us = exposure_config_to_us(&ExposureConfig {
+            auto: false,
+            absolute: exposure_absolute,
+        }) as f32;
+        pylon.insert("exposureTimeUs".to_string(), json!(exposure_us));
+        pylon.insert("gainDb".to_string(), json!(gain.clamp(0.0, 48.0)));
+    } else {
+        let uvc = uvc_object_mut(camera);
+        uvc.insert("autoExposure".to_string(), json!(false));
+        uvc.insert("exposureAbsolute".to_string(), json!(exposure_absolute));
+        uvc.insert("gain".to_string(), gain_json);
+    }
+    Ok(())
+}
+
+fn remember_exposure_gain(
+    index: u32,
+    exposure_absolute: i32,
+    gain: f32,
+    is_pylon: bool,
+) -> Result<(), String> {
+    let root = local_config::project_root()?;
+    let mut config = local_config::load_document(&root)?;
+    write_exposure_gain(&mut config, index, exposure_absolute, gain, is_pylon)?;
+    local_config::save_document(&root, &config)
+}
+
 /// A number in `byIndex` wins. Null, or no record, means leave autofocus.
 fn stored_focus(camera: &Value, index: u32) -> Option<u32> {
     let camera = camera.as_object()?;
@@ -1524,6 +1879,9 @@ fn write_focus(config: &mut Value, index: u32, focus: Option<u32>) -> Result<(),
             "brightness",
             "contrast",
             "scale",
+            "rotate180",
+            "exposureAbsolute",
+            "gain",
         ]
         .into_iter()
         .filter_map(|name| camera.get(name).map(|value| (name, value.clone())))
@@ -2680,7 +3038,7 @@ mod tests {
     #[ignore = "opens a real camera"]
     fn live_uvc_controls_preview_and_snapshot() {
         let index = saved_index();
-        let exposure = set_camera_exposure(Some(index), 156).expect("exposure command");
+        let exposure = set_camera_exposure(Some(index), 156, None).expect("exposure command");
         eprintln!("exposure {exposure}");
         assert_eq!(exposure["status"], "pass", "{exposure}");
         let applied = exposure["applied"].as_i64().expect("applied exposure");
@@ -2689,7 +3047,7 @@ mod tests {
             "{exposure}"
         );
 
-        let gain = set_camera_gain(Some(index), 0.0).expect("gain command");
+        let gain = set_camera_gain(Some(index), 0.0, None).expect("gain command");
         eprintln!("gain {gain}");
         assert_eq!(gain["status"], "pass", "{gain}");
         assert_eq!(gain["applied"].as_i64().unwrap_or(-1), 0, "{gain}");
@@ -2779,5 +3137,98 @@ mod tests {
         let (vga, vw, vh) = rgb_preview_frame(&rgb_vga, mode_vga).unwrap();
         assert_eq!((vw, vh), (640, 480));
         assert_eq!(vga.len(), 640 * 480 * 3);
+    }
+
+    #[test]
+    fn rotate_rgb_180_and_nv12_180_invert_pixel_order() {
+        // 2x2 RGB pixels: top-left (1,2,3), top-right (4,5,6), bottom-left (7,8,9), bottom-right (10,11,12)
+        let original = vec![1_u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let mut rotated = original.clone();
+        rotate_rgb_180(&mut rotated);
+        assert_eq!(rotated, vec![10, 11, 12, 7, 8, 9, 4, 5, 6, 1, 2, 3]);
+        rotate_rgb_180(&mut rotated);
+        assert_eq!(rotated, original);
+
+        // 4x2 NV12: 8 Y bytes followed by 2 UV pairs (4 bytes)
+        let nv12 = vec![10_u8, 20, 30, 40, 50, 60, 70, 80, 1, 2, 3, 4];
+        let nv12_rot = rotate_nv12_180(&nv12, 4, 2).unwrap();
+        assert_eq!(nv12_rot, vec![80, 70, 60, 50, 40, 30, 20, 10, 3, 4, 1, 2]);
+        let nv12_back = rotate_nv12_180(&nv12_rot, 4, 2).unwrap();
+        assert_eq!(nv12_back, nv12);
+
+        let rgb_mode = Mode {
+            index: 0,
+            width: 2,
+            height: 2,
+            fps_num: 30_000,
+            fps_den: 1000,
+            format: PixelFormat::Rgb8,
+        };
+        let (jpeg, pw, ph) = encode_preview_oriented(&original, rgb_mode, true).unwrap();
+        assert_eq!((pw, ph), (2, 2));
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+        let (full_jpeg, fw, fh) = encode_full_preview_oriented(&nv12, Mode {
+            index: 0,
+            width: 4,
+            height: 2,
+            fps_num: 30_000,
+            fps_den: 1000,
+            format: PixelFormat::Nv12,
+        }, true).unwrap();
+        assert_eq!((fw, fh), (4, 2));
+        assert!(full_jpeg.starts_with(&[0xFF, 0xD8]));
+    }
+
+    #[test]
+    fn stored_rotate180_prefers_by_index_and_defaults_false() {
+        let camera = json!({
+            "index": 1,
+            "rotate180": true,
+            "byIndex": {
+                "0": { "rotate180": true },
+                "1": { "rotate180": false }
+            }
+        });
+        assert!(stored_rotate180(&camera, 0));
+        assert!(!stored_rotate180(&camera, 1));
+        assert!(!stored_rotate180(&camera, 2));
+
+        let legacy = json!({ "index": 2, "rotate180": true });
+        assert!(stored_rotate180(&legacy, 2));
+        assert!(!stored_rotate180(&legacy, 0));
+    }
+
+    #[test]
+    fn write_exposure_gain_updates_camera_and_driver_settings() {
+        let mut config = json!({
+            "camera": {
+                "index": 0,
+                "byIndex": {
+                    "0": {
+                        "focus": 42,
+                        "rotate180": true,
+                        "scale": { "mmPerPx": 0.1, "width": 1280, "height": 720 }
+                    }
+                }
+            }
+        });
+        write_exposure_gain(&mut config, 0, -5, 12.0, false).unwrap();
+        assert_eq!(config["camera"]["byIndex"]["0"]["exposureAbsolute"], -5);
+        assert_eq!(config["camera"]["byIndex"]["0"]["gain"], 12);
+        assert_eq!(config["camera"]["byIndex"]["0"]["focus"], 42);
+        assert_eq!(config["camera"]["byIndex"]["0"]["rotate180"], true);
+        assert_eq!(config["camera"]["uvcSettings"]["autoExposure"], false);
+        assert_eq!(config["camera"]["uvcSettings"]["exposureAbsolute"], -5);
+        assert_eq!(config["camera"]["uvcSettings"]["gain"], 12);
+
+        let driver = load_camera_driver(&config["camera"]);
+        assert_eq!(driver.uvc.exposure_absolute, -5);
+        assert_eq!(driver.uvc.gain, 12.0);
+        assert!(!driver.uvc.auto_exposure);
+
+        write_exposure_gain(&mut config, 1, 200, 6.5, true).unwrap();
+        assert_eq!(config["camera"]["byIndex"]["1"]["exposureAbsolute"], 200);
+        assert_eq!(config["camera"]["byIndex"]["1"]["gain"], 6.5);
+        assert_eq!(config["camera"]["pylonSettings"]["gainDb"], 6.5);
     }
 }
