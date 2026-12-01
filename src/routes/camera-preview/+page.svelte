@@ -198,6 +198,7 @@ let detectW = 0;
 let detectH = 0;
 let detectMarks: DetectMark[] = [];
 let detectNote = "";
+let detectWarning = "";
 let admin = false;
 let matchThreshold = 0.7;
 let captureMark: PreviewDetectionMark | null = null;
@@ -224,6 +225,7 @@ let marqueeIc = "";
 let marqueeBusy = false;
 let marqueeReady = false;
 let marqueeNote = "";
+let marqueeWarning = "";
 let marqueeGen = 0;
 let drawing = false;
 let drawOrigin = { x: 0, y: 0 };
@@ -972,7 +974,7 @@ function onKeyDown(event: KeyboardEvent) {
 	if (
 		event.key === "Escape" &&
 		!snapshotOpen &&
-		(drawing || marquee || marqueeDraft || marqueeNote)
+		(drawing || marquee || marqueeDraft || marqueeNote || marqueeWarning)
 	) {
 		event.preventDefault();
 		forgetMarquee("vector");
@@ -1247,6 +1249,7 @@ function forgetMarquee(mode: "vector" | "frame" | "view") {
 	marqueeReady = false;
 	marqueeBusy = false;
 	marqueeNote = "";
+	marqueeWarning = "";
 	if (mode === "view") return;
 	const command =
 		mode === "frame" ? "release_preview_frame" : "clear_marquee_reference";
@@ -1939,6 +1942,7 @@ function clearDetect() {
 	sourceH = 0;
 	detectMarks = [];
 	detectNote = "";
+	detectWarning = "";
 	selectedMarkIndex = null;
 	chosenIc = {};
 	assignGen += 1;
@@ -1983,6 +1987,7 @@ async function runDetect() {
 	const wantSam = samAvailable && layers.sam;
 	detectBusy = true;
 	detectNote = "";
+	detectWarning = "";
 	selectedMarkIndex = null;
 	chosenIc = {};
 	assignGen += 1;
@@ -2202,6 +2207,20 @@ async function openCatalogueCapture(mark: PreviewDetectionMark) {
 	}
 }
 
+type SaveCatalogueResult = {
+	message?: unknown;
+	warnings?: unknown;
+};
+
+function readSaveWarning(result: SaveCatalogueResult): string {
+	if (!Array.isArray(result.warnings)) return "";
+	return result.warnings
+		.filter((item): item is string => typeof item === "string")
+		.map((item) => item.trim())
+		.filter((item) => item.length > 0)
+		.join(" ");
+}
+
 async function saveCatalogueCrop() {
 	const mark = captureMark;
 	const ic = captureIc.trim();
@@ -2209,8 +2228,9 @@ async function saveCatalogueCrop() {
 	const gen = captureGen;
 	captureBusy = true;
 	captureNote = "";
+	detectWarning = "";
 	try {
-		const result = await invoke<{ message?: unknown }>("save_catalogue_crop", {
+		const result = await invoke<SaveCatalogueResult>("save_catalogue_crop", {
 			ic,
 			x1: mark.sensor[0],
 			y1: mark.sensor[1],
@@ -2220,8 +2240,10 @@ async function saveCatalogueCrop() {
 		if (closed || gen !== captureGen) return;
 		const message =
 			typeof result.message === "string" ? result.message.trim() : "";
+		const warning = readSaveWarning(result);
 		closeCatalogue();
 		detectNote = message || "Saved to the catalogue.";
+		detectWarning = warning;
 	} catch (err: unknown) {
 		if (closed || gen !== captureGen) return;
 		captureNote = invokeMessage(err, "Could not save the crop.");
@@ -2262,13 +2284,14 @@ async function assignAs(mark: PreviewDetectionMark, ic: string) {
 	selectedMarkIndex = mark.index;
 	const gen = ++assignGen;
 	assignBusyIndex = mark.index;
+	detectWarning = "";
 	if (mark.index in assignNotes) {
 		const next = { ...assignNotes };
 		delete next[mark.index];
 		assignNotes = next;
 	}
 	try {
-		const result = await invoke<{ message?: unknown }>("save_catalogue_crop", {
+		const result = await invoke<SaveCatalogueResult>("save_catalogue_crop", {
 			ic,
 			x1: mark.sensor[0],
 			y1: mark.sensor[1],
@@ -2278,14 +2301,20 @@ async function assignAs(mark: PreviewDetectionMark, ic: string) {
 		if (closed || gen !== assignGen) return;
 		const message =
 			typeof result.message === "string" ? result.message.trim() : "";
+		const warning = readSaveWarning(result);
 		const hit = mark.dinoMatches.find((item) => item.ic === ic);
 		const text = message || `Appended ${hit ? dinoMatchLabel(hit) : ic}.`;
 		detectNote = text;
-		assignNotes = { ...assignNotes, [mark.index]: { text, error: false } };
+		detectWarning = warning;
+		assignNotes = {
+			...assignNotes,
+			[mark.index]: { text, error: false, ...(warning ? { warning } : {}) },
+		};
 	} catch (err: unknown) {
 		if (closed || gen !== assignGen) return;
 		const errText = invokeMessage(err, "Could not save the crop.");
 		detectNote = errText;
+		detectWarning = "";
 		assignNotes = {
 			...assignNotes,
 			[mark.index]: { text: errText, error: true },
@@ -2318,6 +2347,7 @@ async function commitMarquee(region: Region) {
 	marqueeDraft = null;
 	marqueeReady = false;
 	marqueeNote = "";
+	marqueeWarning = "";
 	if (!source || source.w < 1 || source.h < 1) {
 		marqueeSource = null;
 		marqueeNote = "Draw a larger region.";
@@ -2351,8 +2381,9 @@ async function saveMarquee() {
 	const gen = marqueeGen;
 	marqueeBusy = true;
 	marqueeNote = "";
+	marqueeWarning = "";
 	try {
-		const result = await invoke<{ message?: unknown }>("save_catalogue_crop", {
+		const result = await invoke<SaveCatalogueResult>("save_catalogue_crop", {
 			ic,
 			x1: source.x,
 			y1: source.y,
@@ -2366,12 +2397,14 @@ async function saveMarquee() {
 		const message =
 			typeof result.message === "string" ? result.message.trim() : "";
 		marqueeNote = message || "Saved to the catalogue.";
+		marqueeWarning = readSaveWarning(result);
 		void invoke("clear_marquee_reference").catch(() => {
 			// The catalogue crop is already stored. The letterbox vector can stay.
 		});
 	} catch (err: unknown) {
 		if (closed || gen !== marqueeGen) return;
 		marqueeNote = invokeMessage(err, "Could not save the crop.");
+		marqueeWarning = "";
 	} finally {
 		if (gen === marqueeGen) marqueeBusy = false;
 	}
@@ -2736,6 +2769,9 @@ onDestroy(() => {
 	{:else if detectNote}
 		<p class="shrink-0 px-4 py-1 text-xs text-amber-200">{detectNote}</p>
 	{/if}
+	{#if detectWarning}
+		<p class="shrink-0 px-4 py-1 text-xs text-amber-300" role="status">{detectWarning}</p>
+	{/if}
 	<div
 		bind:this={viewportEl}
 		class="relative min-h-0 flex-1 select-none overflow-hidden bg-black"
@@ -2965,7 +3001,7 @@ onDestroy(() => {
 				onOpenCatalogueCapture={openCatalogueCapture}
 				onClearDetect={clearDetect}
 			/>
-			{#if admin && (marquee || marqueeNote)}
+			{#if admin && (marquee || marqueeNote || marqueeWarning)}
 				<div
 					class="absolute right-3 top-3 z-[5] w-56 border border-neutral-700 bg-neutral-950/95 px-3 py-2"
 					on:pointerdown|stopPropagation
@@ -3013,6 +3049,9 @@ onDestroy(() => {
 						<p class="mt-1 text-xs text-neutral-300">Reading the region...</p>
 					{:else if marqueeNote}
 						<p class="mt-1 text-xs text-neutral-200">{marqueeNote}</p>
+					{/if}
+					{#if marqueeWarning}
+						<p class="mt-1 text-xs text-amber-300" role="status">{marqueeWarning}</p>
 					{/if}
 				</div>
 			{/if}

@@ -5,6 +5,7 @@ import type { MetrologySpan } from "$lib/metrology";
 export type AssignRowNote = {
 	text: string;
 	error: boolean;
+	warning?: string;
 };
 
 export type PreviewDetectionMark = {
@@ -241,6 +242,11 @@ onMount(() => {
 							>
 								{rowNote.text}
 							</p>
+							{#if rowNote.warning}
+								<p class="mt-0.5 px-1 text-xs font-medium text-amber-300">
+									{rowNote.warning}
+								</p>
+							{/if}
 						{/if}
 					{/if}
 					{#if mark.catalogueMiss}
