@@ -21,8 +21,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
-use tauri_plugin_dialog::DialogExt;
 
 use crate::detect;
 use crate::inference_ep::{self, Provider};
@@ -744,10 +742,6 @@ fn references_path() -> Result<PathBuf, String> {
     Ok(root.join("vision").join(REFERENCES_FILE))
 }
 
-fn log_references_path(path: &Path) {
-    eprintln!("DINOv2 references path: {}", path.display());
-}
-
 /// Load the file next to config.local.json. A missing file leaves memory as it is.
 /// A bad file is a warning and also leaves memory as it is.
 pub(crate) fn load_saved_references() {
@@ -857,228 +851,6 @@ fn replace_reference_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn same_file(left: &Path, right: &Path) -> bool {
-    match (left.canonicalize(), right.canonicalize()) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
-    }
-}
-
-/// Copy a valid reference file over `dest` and replace the in-memory map.
-/// A file that does not parse leaves both the destination and memory unchanged.
-/// The returned count is the number of ICs now stored.
-pub(crate) fn install_reference_file(source: &Path, dest: &Path) -> Result<usize, String> {
-    let bytes =
-        fs::read(source).map_err(|err| format!("Could not read DINOv2 references: {err}"))?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| "Selected file is not a valid DINOv2 reference file.".to_string())?;
-    let clean = parse_reference_map(&text)
-        .map_err(|_| "Selected file is not a valid DINOv2 reference file.".to_string())?;
-    if !same_file(source, dest) {
-        replace_reference_bytes(dest, text.as_bytes())?;
-    }
-    let count = clean.vectors.len();
-    *lock(&REFERENCES) = clean;
-    Ok(count)
-}
-
-pub(crate) fn references_loaded_message(classes: usize) -> String {
-    format!("References loaded {classes} ICs.")
-}
-
-#[derive(Clone, Serialize)]
-pub struct ReferenceUpdate {
-    pub classes: usize,
-    pub message: String,
-    pub path: String,
-}
-
-fn reference_update(path: &Path, classes: usize, message: String) -> ReferenceUpdate {
-    ReferenceUpdate {
-        classes,
-        message,
-        path: path.display().to_string(),
-    }
-}
-
-/// Native JSON picker, then replace the saved file and the in-memory book.
-/// The dialog runs off the main thread. A panic becomes a status string.
-fn install_picked_references(app: AppHandle, dest: PathBuf) -> Result<ReferenceUpdate, String> {
-    let mut picker = app
-        .dialog()
-        .file()
-        .add_filter("JSON", &["json"])
-        .set_title("Update references");
-    if let Some(window) = app.get_webview_window("main") {
-        picker = picker.set_parent(&window);
-    }
-    if let Some(dir) = dest.parent() {
-        if dir.is_dir() {
-            picker = picker.set_directory(dir);
-        }
-    }
-    let picked = picker.blocking_pick_file();
-    let Some(picked) = picked else {
-        return Ok(reference_update(
-            &dest,
-            lock(&REFERENCES).vectors.len(),
-            "No file selected.".to_string(),
-        ));
-    };
-    let source = match picked.into_path() {
-        Ok(path) => path,
-        Err(_) => return Err("Could not read the selected file.".to_string()),
-    };
-    if !source
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-    {
-        return Err("Selected file is not a valid DINOv2 reference file.".to_string());
-    }
-    let classes = install_reference_file(&source, &dest)?;
-    eprintln!(
-        "DINOv2 references loaded: {classes} classes from {}",
-        dest.display()
-    );
-    Ok(reference_update(
-        &dest,
-        classes,
-        references_loaded_message(classes),
-    ))
-}
-
-/// Replace `vision/dinov2-references.json` with the chosen file and load it.
-/// Cancel leaves the saved file and the in-memory map as they are.
-/// The next detection uses the loaded embeddings. The app does not need a restart.
-///
-/// The picker is the native file dialog and accepts `.json`. It does not run on
-/// the main thread: a sync command blocks that thread, and the dialog waits for it.
-#[tauri::command]
-pub async fn update_references(app: AppHandle) -> Result<ReferenceUpdate, String> {
-    let dest = references_path()?;
-    log_references_path(&dest);
-    let joined = tauri::async_runtime::spawn_blocking(move || {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            install_picked_references(app, dest)
-        }))
-    })
-    .await;
-    match joined {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) | Err(_) => Err("Could not update the references".to_string()),
-    }
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct ReferenceRow {
-    pub ic: String,
-    /// Saved override. Absent when this IC uses the Training match score.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub threshold: Option<f32>,
-    pub count: usize,
-}
-
-/// One row per saved IC, sorted by IC.
-pub(crate) fn reference_rows() -> Vec<ReferenceRow> {
-    let guard = lock(&REFERENCES);
-    let mut rows: Vec<ReferenceRow> = guard
-        .vectors
-        .iter()
-        .map(|(ic, vectors)| ReferenceRow {
-            ic: ic.clone(),
-            threshold: guard.thresholds.get(ic).copied(),
-            count: vectors.len(),
-        })
-        .collect();
-    rows.sort_by(|left, right| left.ic.cmp(&right.ic));
-    rows
-}
-
-/// Store one IC's threshold and write the reference file.
-/// The next detection reads this value from memory.
-pub(crate) fn apply_reference_threshold(ic: &str, threshold: f32) -> Result<ReferenceRow, String> {
-    let ic = ic.trim();
-    if ic.is_empty() {
-        return Err("That IC is not saved.".to_string());
-    }
-    let Some(stored) = stored_threshold(threshold) else {
-        return Err("Enter a threshold from 0.50 to 0.95.".to_string());
-    };
-    let row = {
-        let mut guard = lock(&REFERENCES);
-        if !guard.vectors.contains_key(ic) {
-            return Err("That IC is not saved.".to_string());
-        }
-        guard.thresholds.insert(ic.to_string(), stored);
-        ReferenceRow {
-            ic: ic.to_string(),
-            threshold: Some(stored),
-            count: guard.vectors.get(ic).map(Vec::len).unwrap_or(0),
-        }
-    };
-    persist_references();
-    Ok(row)
-}
-
-/// Remove one IC from memory and from the reference file.
-pub(crate) fn remove_reference(ic: &str) -> Result<(), String> {
-    let ic = ic.trim();
-    {
-        let mut guard = lock(&REFERENCES);
-        if guard.vectors.remove(ic).is_none() {
-            return Err("That IC is not saved.".to_string());
-        }
-        guard.thresholds.remove(ic);
-    }
-    persist_references();
-    Ok(())
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct ReferenceList {
-    pub path: String,
-    pub rows: Vec<ReferenceRow>,
-}
-
-/// Read one reference file into memory and return its rows.
-/// A missing file is an empty list and does not clear memory.
-/// Invalid JSON and permission errors are returned and leave memory unchanged.
-pub(crate) fn reference_list_from(path: &Path) -> Result<ReferenceList, String> {
-    let rows = match load_references_from(path)? {
-        true => reference_rows(),
-        false => Vec::new(),
-    };
-    Ok(ReferenceList {
-        path: path.display().to_string(),
-        rows,
-    })
-}
-
-#[tauri::command]
-pub async fn list_references() -> Result<ReferenceList, String> {
-    let path = references_path()?;
-    log_references_path(&path);
-    let joined = tauri::async_runtime::spawn_blocking(move || {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reference_list_from(&path)))
-    })
-    .await;
-    match joined {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) | Err(_) => Err("Could not load the references".to_string()),
-    }
-}
-
-#[tauri::command]
-pub fn set_reference_threshold(ic: String, threshold: f64) -> Result<ReferenceRow, String> {
-    apply_reference_threshold(&ic, threshold as f32)
-}
-
-#[tauri::command]
-pub fn delete_reference(ic: String) -> Result<(), String> {
-    remove_reference(&ic)
-}
-
 pub(crate) fn save_references_to(path: &Path) -> Result<(), String> {
     let guard = lock(&REFERENCES);
     let file = ReferenceFile {
@@ -1184,53 +956,6 @@ fn embed_crops(
     EmbedDebug { lines, counted }
 }
 
-/// Append or replace the vectors for each listed IC. Other ICs stay.
-fn store_grouped(
-    mut grouped: HashMap<String, Vec<Vec<f32>>>,
-    order: Vec<String>,
-    replace: bool,
-) -> Vec<(String, usize)> {
-    let mut guard = lock(&REFERENCES);
-    for ic in &order {
-        let Some(vectors) = grouped.remove(ic) else {
-            continue;
-        };
-        if replace {
-            guard.vectors.insert(ic.clone(), vectors);
-        } else {
-            guard.vectors.entry(ic.clone()).or_default().extend(vectors);
-        }
-    }
-    let mut rows: Vec<(String, usize)> = order
-        .into_iter()
-        .map(|ic| {
-            let count = guard.vectors.get(&ic).map(Vec::len).unwrap_or(0);
-            (ic, count)
-        })
-        .collect();
-    rows.sort_by(|left, right| left.0.cmp(&right.0));
-    rows
-}
-
-fn saved_message(rows: &[(String, usize)], replace: bool) -> String {
-    let verb = if replace { "Replaced" } else { "Saved" };
-    let body = rows
-        .iter()
-        .map(|(ic, count)| format!("{ic} ({count})"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("{verb} {body}.")
-}
-
-/// Write the in-memory map. Unit tests keep the file write on an explicit path.
-pub(crate) fn write_references() -> Result<(), String> {
-    if cfg!(test) {
-        return Ok(());
-    }
-    let path = references_path()?;
-    save_references_to(&path)
-}
-
 fn marquee_bbox(x: f64, y: f64, w: f64, h: f64) -> Result<[i32; 4], String> {
     if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
         return Err("Draw a larger region.".to_string());
@@ -1249,7 +974,7 @@ fn marquee_bbox(x: f64, y: f64, w: f64, h: f64) -> Result<[i32; 4], String> {
 }
 
 /// Crop the held preview frame and run DINOv2 only. YOLO is not used.
-/// The vector stays unlabelled until `save_marquee_reference` assigns an IC.
+/// Keeps the vector in memory until replaced or cleared.
 #[tauri::command]
 pub fn embed_marquee(x: f64, y: f64, w: f64, h: f64) -> Result<(), String> {
     let bbox = marquee_bbox(x, y, w, h)?;
@@ -1289,46 +1014,6 @@ pub fn embed_marquee(x: f64, y: f64, w: f64, h: f64) -> Result<(), String> {
     eprintln!("DINOv2 marquee norm {norm:.4}");
     *lock(&MARQUEE) = Some(values);
     Ok(())
-}
-
-/// Store the pending marquee vector under `ic`.
-/// Append adds it. Replace swaps that IC only. Other ICs stay.
-pub(crate) fn apply_marquee_reference(
-    ic: &str,
-    replace: bool,
-) -> Result<Vec<(String, usize)>, String> {
-    let ic = ic.trim();
-    if ic.is_empty() {
-        return Err("Enter an IC.".to_string());
-    }
-    let values = lock(&MARQUEE)
-        .clone()
-        .ok_or_else(|| "Draw a region before saving a reference.".to_string())?;
-    if values.is_empty() || values.iter().any(|value| !value.is_finite()) {
-        return Err("That region has no DINOv2 embedding.".to_string());
-    }
-    let rows = store_grouped(
-        HashMap::from([(ic.to_string(), vec![values.clone()])]),
-        vec![ic.to_string()],
-        replace,
-    );
-    let mut guard = lock(&MARQUEE);
-    if guard.as_ref() == Some(&values) {
-        *guard = None;
-    }
-    Ok(rows)
-}
-
-/// Save the marquee crop under the IC the admin typed or picked.
-#[tauri::command]
-pub fn save_marquee_reference(ic: String, replace: Option<bool>) -> Result<String, String> {
-    let replace = replace.unwrap_or(false);
-    let rows = apply_marquee_reference(&ic, replace)?;
-    write_references()?;
-    for (name, count) in &rows {
-        eprintln!("DINOv2 reference {name} stored {count}");
-    }
-    Ok(saved_message(&rows, replace))
 }
 
 /// Drop a marquee vector the preview discarded. The held frame stays.
@@ -1776,73 +1461,14 @@ mod tests {
     }
 
     #[test]
-    fn marquee_vector_appends_or_replaces_one_class_and_reloads() {
+    fn marquee_state_clears_and_validates_bounds() {
         let _hold = lock_for_test();
         clear_references();
         clear_held_frame();
-        remember("OTHER", &[0.0, 1.0, 0.0, 0.0]);
-        remember("2BBMNM08", &[0.0, 1.0, 0.0, 0.0]);
         hold_marquee(vec![1.0, 0.0, 0.0, 0.0]);
-        let rows = apply_marquee_reference("2BBMNM08", false).unwrap();
-        assert_eq!(rows, vec![("2BBMNM08".to_string(), 2)]);
-        assert!(lock(&MARQUEE).is_none());
-        assert_eq!(
-            best_similarity("2BBMNM08", &[1.0, 0.0, 0.0, 0.0]),
-            Some(1.0)
-        );
-        assert_eq!(
-            best_similarity("2BBMNM08", &[0.0, 1.0, 0.0, 0.0]),
-            Some(1.0)
-        );
-        assert_eq!(best_similarity("OTHER", &[0.0, 1.0, 0.0, 0.0]), Some(1.0));
-
-        hold_marquee(vec![0.0, 0.0, 1.0, 0.0]);
-        let rows = apply_marquee_reference("2BBMNM08", true).unwrap();
-        assert_eq!(rows, vec![("2BBMNM08".to_string(), 1)]);
-        assert!(
-            best_similarity("2BBMNM08", &[0.0, 1.0, 0.0, 0.0])
-                .unwrap()
-                .abs()
-                < 0.001
-        );
-        assert_eq!(
-            best_similarity("2BBMNM08", &[0.0, 0.0, 1.0, 0.0]),
-            Some(1.0)
-        );
-        assert_eq!(best_similarity("OTHER", &[0.0, 1.0, 0.0, 0.0]), Some(1.0));
-
-        hold_marquee(vec![1.0, 0.0, 0.0, 0.0]);
-        let rows = apply_marquee_reference(" 6PBB33 ", false).unwrap();
-        assert_eq!(rows, vec![("6PBB33".to_string(), 1)]);
-        assert_eq!(saved_message(&rows, false), "Saved 6PBB33 (1).");
-
-        let path = std::env::temp_dir().join(format!(
-            "ls-vision-dino-marquee-{}.json",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        save_references_to(&path).unwrap();
-        clear_references();
-        assert!(best_similarity("6PBB33", &[1.0, 0.0, 0.0, 0.0]).is_none());
-        assert_eq!(load_references_from(&path).unwrap(), true);
-        assert_eq!(best_similarity("6PBB33", &[1.0, 0.0, 0.0, 0.0]), Some(1.0));
-        assert_eq!(
-            best_similarity("2BBMNM08", &[0.0, 0.0, 1.0, 0.0]),
-            Some(1.0)
-        );
-        assert_eq!(best_similarity("OTHER", &[0.0, 1.0, 0.0, 0.0]), Some(1.0));
-
-        hold_marquee(vec![1.0, 0.0, 0.0, 0.0]);
-        let blank = apply_marquee_reference("  ", false).unwrap_err();
-        assert!(blank.contains("Enter an IC"), "{blank}");
         assert!(lock(&MARQUEE).is_some());
         clear_marquee_reference();
-        let missing = apply_marquee_reference("2BBMNM08", false).unwrap_err();
-        assert!(missing.contains("Draw a region"), "{missing}");
-
-        hold_marquee(vec![f32::NAN, 1.0]);
-        let bad = apply_marquee_reference("2BBMNM08", false).unwrap_err();
-        assert!(bad.contains("no DINOv2"), "{bad}");
+        assert!(lock(&MARQUEE).is_none());
 
         hold_marquee(vec![1.0, 0.0, 0.0, 0.0]);
         hold_frame(&[9, 9, 9, 8, 8, 8, 7, 7, 7, 6, 6, 6], 2, 2);
@@ -1856,186 +1482,35 @@ mod tests {
 
         clear_references();
         clear_held_frame();
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
-    fn imported_file_replaces_memory_and_the_saved_references() {
+    fn per_ic_threshold_is_loaded_clamped_and_gates_the_next_count() {
         let _hold = lock_for_test();
         clear_references();
-        remember("OLD", &[0.0, 1.0, 0.0, 0.0]);
         let dir = std::env::temp_dir().join(format!(
-            "ls-vision-dino-import-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("dinov2-references.json");
-        let dest = dir.join("installed").join("dinov2-references.json");
-        let body = concat!(
-            r#"{"version":1,"references":{"#,
-            r#"" ":[[1.0,0.0]],"#,
-            r#""OK":[[],[1.0,0.0,0.0,0.0]],"#,
-            r#""6PBB33":[[0.0,0.0,1.0,0.0]]"#,
-            "}}"
-        );
-        std::fs::write(&source, body).unwrap();
-        let count = install_reference_file(&source, &dest).unwrap();
-        assert_eq!(count, 2);
-        assert_eq!(references_loaded_message(count), "References loaded 2 ICs.");
-        assert!(best_similarity("OLD", &[0.0, 1.0, 0.0, 0.0]).is_none());
-        assert_eq!(best_similarity("OK", &[1.0, 0.0, 0.0, 0.0]), Some(1.0));
-        assert_eq!(best_similarity("6PBB33", &[0.0, 0.0, 1.0, 0.0]), Some(1.0));
-        assert_eq!(
-            std::fs::read(&dest).unwrap(),
-            std::fs::read(&source).unwrap()
-        );
-
-        clear_references();
-        assert!(best_similarity("OK", &[1.0, 0.0, 0.0, 0.0]).is_none());
-        assert_eq!(load_references_from(&dest).unwrap(), true);
-        assert_eq!(best_similarity("OK", &[1.0, 0.0, 0.0, 0.0]), Some(1.0));
-
-        let kept = std::fs::read(&dest).unwrap();
-        let bad = dir.join("bad.json");
-        std::fs::write(&bad, b"not json").unwrap();
-        let err = install_reference_file(&bad, &dest).unwrap_err();
-        assert!(err.contains("not a valid"), "{err}");
-        assert_eq!(std::fs::read(&dest).unwrap(), kept);
-        assert_eq!(best_similarity("OK", &[1.0, 0.0, 0.0, 0.0]), Some(1.0));
-        std::fs::write(
-            &bad,
-            r#"{"version":2,"references":{"NEW":[[1.0,0.0,0.0,0.0]]}}"#,
-        )
-        .unwrap();
-        assert!(install_reference_file(&bad, &dest).is_err());
-        assert!(best_similarity("NEW", &[1.0, 0.0, 0.0, 0.0]).is_none());
-        assert_eq!(std::fs::read(&dest).unwrap(), kept);
-
-        let only = dir.join("one.json");
-        std::fs::write(
-            &only,
-            r#"{"version":1,"references":{"2BBMNM08":[[0.0,1.0,0.0,0.0]]}}"#,
-        )
-        .unwrap();
-        assert_eq!(install_reference_file(&only, &dest).unwrap(), 1);
-        assert!(best_similarity("OK", &[1.0, 0.0, 0.0, 0.0]).is_none());
-        assert_eq!(
-            best_similarity("2BBMNM08", &[0.0, 1.0, 0.0, 0.0]),
-            Some(1.0)
-        );
-        assert_eq!(references_loaded_message(1), "References loaded 1 ICs.");
-
-        clear_references();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn per_ic_threshold_is_saved_and_gates_the_next_count() {
-        let _hold = lock_for_test();
-        clear_references();
-        remember("OK", &[1.0, 0.0, 0.0, 0.0]);
-        remember("OK", &[0.0, 1.0, 0.0, 0.0]);
-        remember("6PBB33", &[0.0, 0.0, 1.0, 0.0]);
-        apply_reference_threshold("OLD", 0.8).unwrap_err();
-        let row = apply_reference_threshold(" OK ", 0.91).unwrap();
-        assert_eq!(row.ic, "OK");
-        assert_eq!(row.threshold, Some(0.91));
-        assert_eq!(row.count, 2);
-        assert!((threshold_for("OK", 0.70) - 0.91).abs() < 0.0001);
-        assert!((threshold_for("6PBB33", 0.70) - 0.70).abs() < 0.0001);
-        assert_eq!(
-            reference_counts(Some(0.80), threshold_for("OK", 0.70)),
-            Some(false)
-        );
-        assert_eq!(
-            reference_counts(Some(0.80), threshold_for("6PBB33", 0.70)),
-            Some(true)
-        );
-        assert_eq!(
-            apply_reference_threshold("OK", 0.10).unwrap().threshold,
-            Some(0.50)
-        );
-        assert_eq!(
-            apply_reference_threshold("OK", 1.2).unwrap().threshold,
-            Some(0.95)
-        );
-        let kept = apply_reference_threshold("OK", f32::NAN).unwrap_err();
-        assert!(kept.contains("0.50"), "{kept}");
-        assert!((threshold_for("OK", 0.70) - 0.95).abs() < 0.0001);
-
-        let path = std::env::temp_dir().join(format!(
-            "ls-vision-dino-threshold-{}.json",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        save_references_to(&path).unwrap();
-        clear_references();
-        assert!((threshold_for("OK", 0.70) - 0.70).abs() < 0.0001);
-        assert_eq!(load_references_from(&path).unwrap(), true);
-        assert!((threshold_for("OK", 0.70) - 0.95).abs() < 0.0001);
-        assert_eq!(best_similarity("OK", &[1.0, 0.0, 0.0, 0.0]), Some(1.0));
-        assert_eq!(reference_rows().len(), 2);
-        let listed = reference_rows();
-        assert_eq!(listed[0].ic, "6PBB33");
-        assert_eq!(listed[0].threshold, None);
-        assert_eq!(listed[0].count, 1);
-        assert_eq!(listed[1].ic, "OK");
-        assert_eq!(listed[1].threshold, Some(0.95));
-
-        remove_reference("OK").unwrap();
-        assert!(best_similarity("OK", &[1.0, 0.0, 0.0, 0.0]).is_none());
-        assert!((threshold_for("OK", 0.70) - 0.70).abs() < 0.0001);
-        assert_eq!(best_similarity("6PBB33", &[0.0, 0.0, 1.0, 0.0]), Some(1.0));
-        let missing = remove_reference("OK").unwrap_err();
-        assert!(missing.contains("not saved"), "{missing}");
-        save_references_to(&path).unwrap();
-        clear_references();
-        assert_eq!(load_references_from(&path).unwrap(), true);
-        assert!(best_similarity("OK", &[1.0, 0.0, 0.0, 0.0]).is_none());
-        assert_eq!(best_similarity("6PBB33", &[0.0, 0.0, 1.0, 0.0]), Some(1.0));
-        assert_eq!(reference_rows().len(), 1);
-
-        let dir = path.parent().unwrap().join(format!(
-            "ls-vision-dino-threshold-import-{}",
+            "ls-vision-dino-threshold-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("dinov2-references.json");
-        let dest = dir.join("installed").join("dinov2-references.json");
-        std::fs::write(
-            &source,
-            concat!(
-                r#"{"version":1,"references":{"#,
-                r#""OK":[[1.0,0.0,0.0,0.0]],"#,
-                r#""6PBB33":[[0.0,0.0,1.0,0.0]],"#,
-                r#"" ":[[1.0]]"#,
-                r#"},"thresholds":{"OK":0.91,"GONE":0.8,"OK ":null,"6PBB33":"nope"}}"#,
-            ),
-        )
-        .unwrap();
-        // A bad threshold value makes the whole file invalid, so memory stays.
-        assert!(install_reference_file(&source, &dest).is_err());
-        assert_eq!(best_similarity("6PBB33", &[0.0, 0.0, 1.0, 0.0]), Some(1.0));
+        let path = dir.join("dinov2-references.json");
 
         std::fs::write(
-            &source,
+            &path,
             concat!(
                 r#"{"version":1,"references":{"#,
                 r#""OK":[[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.0]],"#,
-                r#""6PBB33":[[0.0,0.0,1.0,0.0]]"#,
-                r#"},"thresholds":{"OK":0.82,"6PBB33":1.4,"GONE":1.4," ":0.6}}"#,
+                r#""6PBB33":[[0.0,0.0,1.0,0.0]],"#,
+                r#""LOW":[[1.0,0.0,0.0,0.0]]"#,
+                r#"},"thresholds":{"OK":0.82,"6PBB33":1.4,"LOW":0.10,"GONE":1.4," ":0.6}}"#,
             ),
         )
         .unwrap();
-        assert_eq!(install_reference_file(&source, &dest).unwrap(), 2);
+        assert!(load_references_from(&path).unwrap());
         assert!((threshold_for("OK", 0.70) - 0.82).abs() < 0.0001);
         assert!((threshold_for("6PBB33", 0.70) - 0.95).abs() < 0.0001);
+        assert!((threshold_for("LOW", 0.70) - 0.50).abs() < 0.0001);
         assert!((threshold_for("GONE", 0.70) - 0.70).abs() < 0.0001);
         assert_eq!(
             reference_counts(Some(0.80), threshold_for("OK", 0.70)),
@@ -2045,55 +1520,6 @@ mod tests {
             reference_counts(Some(0.96), threshold_for("6PBB33", 0.70)),
             Some(true)
         );
-
-        let plain = dir.join("plain.json");
-        std::fs::write(
-            &plain,
-            r#"{"version":1,"references":{"6PBB33":[[0.0,0.0,1.0,0.0]]}}"#,
-        )
-        .unwrap();
-        assert_eq!(install_reference_file(&plain, &dest).unwrap(), 1);
-        assert!(best_similarity("OK", &[1.0, 0.0, 0.0, 0.0]).is_none());
-        assert!((threshold_for("OK", 0.70) - 0.70).abs() < 0.0001);
-        assert!((threshold_for("6PBB33", 0.70) - 0.70).abs() < 0.0001);
-
-        clear_references();
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn reference_list_reads_the_same_file_and_reports_a_missing_or_invalid_one() {
-        let _hold = lock_for_test();
-        clear_references();
-        let dir = std::env::temp_dir().join(format!("ls-vision-dino-list-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("dinov2-references.json");
-
-        let missing = reference_list_from(&path).unwrap();
-        assert!(missing.rows.is_empty());
-        assert!(missing.path.ends_with("dinov2-references.json"));
-
-        std::fs::write(&path, "{not json").unwrap();
-        let err = reference_list_from(&path).unwrap_err();
-        assert!(err.contains("not valid JSON"), "{err}");
-        assert!(reference_rows().is_empty());
-
-        std::fs::write(&path, r#"{"version":1,"references":{"OK":[[1.0,0.0]]}}"#).unwrap();
-        let list = reference_list_from(&path).unwrap();
-        assert_eq!(list.rows.len(), 1);
-        assert_eq!(list.rows[0].ic, "OK");
-        assert_eq!(list.rows[0].count, 1);
-
-        std::fs::write(&path, "{").unwrap();
-        let err = reference_list_from(&path).unwrap_err();
-        assert!(err.contains("not valid JSON"), "{err}");
-        assert_eq!(reference_rows().len(), 1);
-
-        std::fs::write(&path, r#"{"version":1,"references":{}}"#).unwrap();
-        let empty = reference_list_from(&path).unwrap();
-        assert!(empty.rows.is_empty());
 
         clear_references();
         let _ = std::fs::remove_dir_all(&dir);
