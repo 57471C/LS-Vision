@@ -15,6 +15,7 @@ export let imageWidth = 0;
 export let imageHeight = 0;
 export let line: ImageLine | null = null;
 export let label = "";
+export let strokeWidth = 2;
 
 const dispatch = createEventDispatcher<{ line: MeasureDraw }>();
 
@@ -141,7 +142,7 @@ function onPointerCancel() {
 				x2={shown.x2}
 				y2={shown.y2}
 				stroke="#facc15"
-				stroke-width="2"
+				stroke-width={strokeWidth}
 				stroke-linecap="butt"
 				vector-effect="non-scaling-stroke"
 			/>

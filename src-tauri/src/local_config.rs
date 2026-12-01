@@ -212,7 +212,10 @@ fn default_config() -> Value {
             "fixedThreshold": 128,
             "minContourAreaPx": 200,
             "lengthToleranceMm": 1.5,
-            "diameterToleranceMm": 0.8
+            "diameterToleranceMm": 0.8,
+            "useSam": true,
+            "samMaskThreshold": 0.0,
+            "samContourEpsilon": 0.004
         },
         "detectRoi": null,
         "detectRois": [null, null, null, null],

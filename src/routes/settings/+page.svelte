@@ -100,6 +100,10 @@ let metrologyFixed = 128;
 let metrologyMinArea = 200;
 let metrologyLengthTol = 1.5;
 let metrologyDiameterTol = 0.8;
+let metrologyUseSam = true;
+let metrologySamThreshold = 0;
+let metrologySamEpsilon = 0.004;
+let samAvailable = false;
 let metrologyNotice = "";
 let savingMetrology = false;
 let roi: DetectRoi | null = null;
@@ -129,6 +133,7 @@ let updatingReferences = false;
 let catalogueOpen = false;
 let catalogueEpoch = 0;
 let replaceCatalogue = false;
+let catalogueWarnings: string[] = [];
 let replaceWarningOpen = false;
 let replaceCancel: HTMLButtonElement | null = null;
 let cropPrompt: { token: number; classes: CropClassPrompt[] } | null = null;
@@ -1500,7 +1505,24 @@ async function withExtractProgress(work: () => Promise<void>): Promise<void> {
 	}
 }
 
+function readCatalogueWarnings(data: Record<string, unknown>): string[] {
+	if (!Array.isArray(data.warnings)) return [];
+	return data.warnings.filter(
+		(entry): entry is string => typeof entry === "string" && entry.trim().length > 0,
+	);
+}
+
+function noteCatalogueWarnings(data: Record<string, unknown>) {
+	const warnings = readCatalogueWarnings(data);
+	if (warnings.length === 0) return;
+	catalogueWarnings = warnings;
+	for (const warning of warnings) {
+		console.warn("Catalogue metrology warning:", warning);
+	}
+}
+
 function applyCatalogueResult(data: Record<string, unknown>) {
+	noteCatalogueWarnings(data);
 	const message =
 		typeof data.message === "string" && data.message
 			? data.message
@@ -1520,6 +1542,7 @@ function applyCatalogueResult(data: Record<string, unknown>) {
 
 async function runCatalogueImport(replace: boolean) {
 	updatingReferences = true;
+	catalogueWarnings = [];
 	const outcome: {
 		data: Record<string, unknown> | null;
 		failed: string;
@@ -1552,6 +1575,7 @@ async function runCatalogueImport(replace: boolean) {
 		const message = typeof data.message === "string" ? data.message : "";
 		const prompt = readCropPrompt(data);
 		if (prompt) {
+			noteCatalogueWarnings(data);
 			if (message.startsWith("Catalogue loaded ")) {
 				showToast(message, "ok");
 				cropChoices = {};
@@ -1695,6 +1719,18 @@ function applyMetrology(value: unknown) {
 	metrologyMinArea = saved.minContourAreaPx;
 	metrologyLengthTol = saved.lengthToleranceMm;
 	metrologyDiameterTol = saved.diameterToleranceMm;
+	metrologyUseSam = saved.useSam;
+	metrologySamThreshold = saved.samMaskThreshold;
+	metrologySamEpsilon = saved.samContourEpsilon;
+}
+
+async function loadSamStatus() {
+	try {
+		const status = await invokeRust<{ loaded?: unknown }>("sam_status");
+		samAvailable = status?.loaded === true;
+	} catch {
+		samAvailable = false;
+	}
 }
 
 async function loadMetrology() {
@@ -1717,6 +1753,9 @@ async function saveMetrology() {
 		minContourAreaPx: metrologyMinArea,
 		lengthToleranceMm: metrologyLengthTol,
 		diameterToleranceMm: metrologyDiameterTol,
+		useSam: metrologyUseSam,
+		samMaskThreshold: metrologySamThreshold,
+		samContourEpsilon: metrologySamEpsilon,
 	};
 	try {
 		const current = await loadDocument();
@@ -3236,6 +3275,7 @@ onMount(() => {
 	window.addEventListener("focus", onWindowFocus);
 	void loadInference();
 	void loadDinoModel();
+	void loadSamStatus();
 	if (!unlocked) {
 		void loadModel();
 		return;
@@ -4230,6 +4270,52 @@ onDestroy(() => {
 											/>
 										</label>
 									</div>
+									<label
+										class="flex items-center gap-3 text-sm font-medium {samAvailable
+											? 'text-neutral-100'
+											: 'cursor-not-allowed text-neutral-500'}"
+									>
+										<input
+											type="checkbox"
+											class="h-5 w-5 accent-blue-500 disabled:opacity-50"
+											checked={samAvailable && metrologyUseSam}
+											disabled={savingMetrology || !samAvailable}
+											on:change={(event) => {
+												if (samAvailable) {
+													metrologyUseSam = event.currentTarget.checked;
+												}
+											}}
+										/>
+										Use SAM outline for metrology
+									</label>
+									{#if samAvailable}
+										<div class="grid grid-cols-2 gap-3 sm:grid-cols-3">
+											<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
+												Mask threshold
+												<input
+													type="number"
+													class="border border-neutral-600 bg-neutral-950 px-3 py-2 text-base font-medium normal-case tracking-normal text-neutral-100 disabled:text-neutral-500"
+													bind:value={metrologySamThreshold}
+													min="-10"
+													max="10"
+													step="0.1"
+													disabled={savingMetrology || !metrologyUseSam}
+												/>
+											</label>
+											<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
+												Contour epsilon
+												<input
+													type="number"
+													class="border border-neutral-600 bg-neutral-950 px-3 py-2 text-base font-medium normal-case tracking-normal text-neutral-100 disabled:text-neutral-500"
+													bind:value={metrologySamEpsilon}
+													min="0"
+													max="0.1"
+													step="0.001"
+													disabled={savingMetrology || !metrologyUseSam}
+												/>
+											</label>
+										</div>
+									{/if}
 								{/if}
 							</fieldset>
 							<button
@@ -4622,6 +4708,24 @@ onDestroy(() => {
 							>
 								View references
 							</button>
+							{#if catalogueWarnings.length > 0}
+								<div
+									class="w-full max-w-2xl border border-amber-700/70 bg-amber-950/40 px-3 py-2 text-xs text-amber-200"
+									role="status"
+								>
+									<p class="font-semibold text-amber-100">
+										Metrology rule warnings ({catalogueWarnings.length}) — using generic measurement fallback:
+									</p>
+									<ul class="mt-1 list-disc space-y-0.5 pl-4">
+										{#each catalogueWarnings.slice(0, 8) as warning}
+											<li>{warning}</li>
+										{/each}
+										{#if catalogueWarnings.length > 8}
+											<li>...and {catalogueWarnings.length - 8} more (see log)</li>
+										{/if}
+									</ul>
+								</div>
+							{/if}
 							<p class="text-sm text-neutral-400">
 								Opens a .tar catalogue. Each JPEG in crops/ is embedded with DINOv2 and saved on this PC. Item codes in the tar are added or updated. Parts and crops already on this PC are kept, including ones an admin added. Fully replace catalogue removes anything that is not in the tar, after a confirmation. The page shows which item code is being extracted and how many crops are done. If a class has more crops than its limit, that list appears after catalogue.json has been written. Truncate removes the extra crops. Keep all raises the limit. A failed write shows the error and does not offer that choice. The checkbox applies to the next import only and is not saved.
 							</p>

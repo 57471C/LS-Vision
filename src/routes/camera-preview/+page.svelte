@@ -45,6 +45,7 @@ import {
 	scaleFromLength,
 } from "$lib/measure";
 import {
+	contourBounds,
 	layoutDimensions,
 	metrologySpans,
 	mismatchNote,
@@ -80,6 +81,7 @@ const DISPLAY_FPS = [15, 20, 25, 30];
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 8;
 const ZOOM_FACTOR = 1.1;
+const OVERLAY_STROKE_PX = 1.25;
 const BAR_HOT_ZONE_PX = 80;
 const BAR_HIDE_DELAY_MS = 1500;
 
@@ -1875,33 +1877,55 @@ function scaleMarks(
 	}));
 }
 
-function previewAvoids(mark: DetectMark): OverlayBox[] {
-	const boxes: OverlayBox[] = [
-		{
+function metrologyAnchor(mark: DetectMark): OverlayBox {
+	return (
+		contourBounds(mark.samOutline) ?? {
 			x: mark.x,
 			y: mark.y,
-			w: Math.max(24, mark.ic.length * 10),
-			h: 20,
-		},
-	];
-	if (mark.metrologyNote) {
+			w: mark.w,
+			h: mark.h,
+		}
+	);
+}
+
+$: previewUnit =
+	fitW > 0 && detectW > 0 && zoom > 0 ? detectW / (fitW * zoom) : 1;
+
+function previewAvoids(mark: DetectMark, unit: number): OverlayBox[] {
+	const boxes: OverlayBox[] = [];
+	if (layers.yolo) {
+		const labelFont = 12 * unit;
 		boxes.push({
 			x: mark.x,
-			y: mark.y + mark.h + 4,
-			w: Math.ceil(mark.metrologyNote.length * 9.6) + 12,
-			h: 22,
+			y: mark.y,
+			w: Math.max(24 * unit, mark.ic.length * labelFont * 0.65),
+			h: 16 * unit,
+		});
+	}
+	if (mark.metrologyNote) {
+		const anchor = metrologyAnchor(mark);
+		const noteFont = 12 * unit;
+		const notePadX = 5 * unit;
+		const noteH = 18 * unit;
+		const noteGap = 4 * unit;
+		boxes.push({
+			x: anchor.x,
+			y: anchor.y + anchor.h + noteGap,
+			w: Math.ceil(mark.metrologyNote.length * noteFont * 0.62) + notePadX * 2,
+			h: noteH,
 		});
 	}
 	return boxes;
 }
 
-function dimensionMarks(mark: DetectMark) {
+function dimensionMarks(mark: DetectMark, unit: number) {
 	return layoutDimensions(
 		mark.spans,
 		mark.metrologyMismatch,
-		previewAvoids(mark),
+		previewAvoids(mark, unit),
 		{ x: 0, y: 0, w: detectW, h: detectH },
-		fitW > 0 && detectW > 0 ? detectW / fitW : 1,
+		unit,
+		mark.samOutline.length >= 3 ? mark.samOutline : undefined,
 	);
 }
 
@@ -2751,6 +2775,7 @@ onDestroy(() => {
 					imageHeight={frameH}
 					line={measureLine}
 					label={measureLabel}
+					strokeWidth={OVERLAY_STROKE_PX}
 					on:line={onMeasureLine}
 				/>
 			</div>
@@ -2782,7 +2807,7 @@ onDestroy(() => {
 								x2={aim.x}
 								y2={overlayH}
 								stroke="#ef4444"
-								stroke-width="1"
+								stroke-width={OVERLAY_STROKE_PX}
 								vector-effect="non-scaling-stroke"
 								data-crosshair="v"
 							/>
@@ -2792,7 +2817,7 @@ onDestroy(() => {
 								x2={overlayW}
 								y2={aim.y}
 								stroke="#ef4444"
-								stroke-width="1"
+								stroke-width={OVERLAY_STROKE_PX}
 								vector-effect="non-scaling-stroke"
 								data-crosshair="h"
 							/>
@@ -2805,8 +2830,8 @@ onDestroy(() => {
 								height={shownMarquee.h}
 								fill="rgba(250, 204, 21, 0.18)"
 								stroke="#facc15"
-								stroke-width="2"
-								stroke-dasharray="8 4"
+								stroke-width={OVERLAY_STROKE_PX}
+								stroke-dasharray="6 3"
 								vector-effect="non-scaling-stroke"
 								data-marquee
 							/>
@@ -2830,12 +2855,10 @@ onDestroy(() => {
 			{#if layers.yolo || layers.metrology || layers.sam}
 				<svg
 					class="pointer-events-none absolute"
-					style:left="{fitLeft}px"
-					style:top="{fitTop}px"
-					style:width="{fitW}px"
-					style:height="{fitH}px"
-					style:transform="translate({panX}px, {panY}px) scale({zoom})"
-					style:transform-origin="0 0"
+					style:left="{fitLeft + panX}px"
+					style:top="{fitTop + panY}px"
+					style:width="{fitW * zoom}px"
+					style:height="{fitH * zoom}px"
 					viewBox="0 0 {detectW} {detectH}"
 					preserveAspectRatio="none"
 					aria-hidden="true"
@@ -2846,7 +2869,7 @@ onDestroy(() => {
 								points={mark.samOutline.map(([px, py]) => `${px},${py}`).join(" ")}
 								fill="none"
 								stroke="#22d3ee"
-								stroke-width="2"
+								stroke-width={OVERLAY_STROKE_PX}
 								stroke-linejoin="round"
 								vector-effect="non-scaling-stroke"
 								pointer-events="none"
@@ -2862,7 +2885,7 @@ onDestroy(() => {
 									height={mark.h}
 									fill="rgba(255, 255, 255, 0.12)"
 									stroke="#ffffff"
-									stroke-width="5"
+									stroke-width={OVERLAY_STROKE_PX * 2}
 									vector-effect="non-scaling-stroke"
 									pointer-events="none"
 								/>
@@ -2874,7 +2897,7 @@ onDestroy(() => {
 								height={mark.h}
 								fill="none"
 								stroke={mark.color}
-								stroke-width="2"
+								stroke-width={OVERLAY_STROKE_PX}
 								stroke-dasharray={mark.catalogueMiss ? "6 3" : "0"}
 								vector-effect="non-scaling-stroke"
 								pointer-events="none"
@@ -2884,9 +2907,9 @@ onDestroy(() => {
 							/>
 							<text
 								x={mark.x}
-								y={mark.y + 16}
+								y={mark.y + 13 * previewUnit}
 								fill={mark.color}
-								font-size="16"
+								font-size={12 * previewUnit}
 								font-family="ui-monospace, monospace"
 								font-weight="600"
 								pointer-events="none"
@@ -2895,24 +2918,31 @@ onDestroy(() => {
 							</text>
 						{/if}
 						{#if layers.metrology}
-							{@const dims = dimensionMarks(mark)}
+							{@const dims = dimensionMarks(mark, previewUnit)}
+							{@const noteAnchor = metrologyAnchor(mark)}
+							{@const noteFont = 12 * previewUnit}
+							{@const notePadX = 5 * previewUnit}
+							{@const noteH = 18 * previewUnit}
+							{@const noteGap = 4 * previewUnit}
+							{@const noteW = Math.ceil(mark.metrologyNote.length * noteFont * 0.62) + notePadX * 2}
 							<DimensionMarks marks={dims} />
 							{#if mark.metrologyNote}
 								<rect
-									x={mark.x}
-									y={mark.y + mark.h + 4}
-									width={Math.ceil(mark.metrologyNote.length * 9.6) + 12}
-									height="22"
+									x={noteAnchor.x}
+									y={noteAnchor.y + noteAnchor.h + noteGap}
+									width={noteW}
+									height={noteH}
 									fill="#dc2626"
 									data-metrology="DIMENSION_MISMATCH"
 								/>
 								<text
-									x={mark.x + 6}
-									y={mark.y + mark.h + 20}
+									x={noteAnchor.x + notePadX}
+									y={noteAnchor.y + noteAnchor.h + noteGap + noteH / 2}
 									fill="#ffffff"
-									font-size="16"
+									font-size={noteFont}
 									font-family="ui-monospace, monospace"
 									font-weight="600"
+									dominant-baseline="central"
 								>
 									{mark.metrologyNote}
 								</text>
