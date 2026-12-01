@@ -35,6 +35,7 @@ use crate::vision::rfdetr::{self, DetectorChoice, DetectorKind, OutputPort};
 const DEFAULT_CONFIDENCE: f32 = 0.45;
 const MIN_CONFIDENCE: f32 = 0.15;
 const MAX_CONFIDENCE: f32 = 0.80;
+const MAX_PREVIEW_CONFIDENCE: f32 = 0.95;
 const DEFAULT_MATCH_THRESHOLD: f32 = 0.70;
 const MIN_MATCH_THRESHOLD: f32 = 0.50;
 const MAX_MATCH_THRESHOLD: f32 = 0.95;
@@ -294,14 +295,13 @@ fn confidence_value(document: &Value) -> f32 {
     (number as f32).clamp(MIN_CONFIDENCE, MAX_CONFIDENCE)
 }
 
-/// Preview Detect may ask for a lower cutoff. Use the lower of that request
-/// and the saved value, still inside 0.15 to 0.80. A missing request keeps
-/// the saved value, which is what the operator barcode path does.
+/// Preview Detect may pass a custom confidence cut-off directly (0.15 to 0.95).
+/// A missing request keeps the saved value, which is what the operator barcode path does.
 fn chosen_confidence(saved: f32, requested: Option<f32>) -> f32 {
     let Some(requested) = requested.filter(|value| value.is_finite()) else {
         return saved;
     };
-    requested.clamp(MIN_CONFIDENCE, MAX_CONFIDENCE).min(saved)
+    requested.clamp(MIN_CONFIDENCE, MAX_PREVIEW_CONFIDENCE)
 }
 
 /// Saved `matchThreshold` in vision/config.local.json. Missing or invalid values use 0.70.
@@ -2974,9 +2974,10 @@ mod tests {
         assert!((confidence_value(&json!({"confidence": 0.99})) - 0.80).abs() < 0.0001);
         assert!((confidence_value(&json!({"confidence": "nope"})) - 0.45).abs() < 0.0001);
         assert!((chosen_confidence(0.40, Some(0.30)) - 0.30).abs() < 0.0001);
-        assert!((chosen_confidence(0.20, Some(0.30)) - 0.20).abs() < 0.0001);
+        assert!((chosen_confidence(0.20, Some(0.65)) - 0.65).abs() < 0.0001);
         assert!((chosen_confidence(0.40, None) - 0.40).abs() < 0.0001);
         assert!((chosen_confidence(0.40, Some(0.05)) - 0.15).abs() < 0.0001);
+        assert!((chosen_confidence(0.40, Some(0.99)) - 0.95).abs() < 0.0001);
         assert!((chosen_confidence(0.40, Some(f32::NAN)) - 0.40).abs() < 0.0001);
         assert!((match_threshold(&Value::Null) - 0.70).abs() < 0.0001);
         assert!((match_threshold(&json!({"matchThreshold": 0.80})) - 0.80).abs() < 0.0001);
