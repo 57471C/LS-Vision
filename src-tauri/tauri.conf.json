@@ -30,6 +30,8 @@
     "resources": {
       "models/dinov2_vits14_reg.onnx": "models/dinov2_vits14_reg.onnx",
       "models/dinov2_vitb14_reg.onnx": "models/dinov2_vitb14_reg.onnx",
+      "models/sam2.1_hiera_base_plus.encoder.onnx": "models/sam2.1_hiera_base_plus.encoder.onnx",
+      "models/sam2.1_hiera_base_plus.decoder.onnx": "models/sam2.1_hiera_base_plus.decoder.onnx",
       "openvino/*.dll": "",
       "opencv/*.dll": "",
       "pylon/*.dll": ""
