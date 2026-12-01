@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.2
+
+- Added a per-camera **Rotate 180°** checkbox in **Settings > Camera**, persisted with that camera's settings and rotating preview, barcode, detection, and snapshot frames by 180° in both the preview window and operator view.
+- Added a **Save** button beside Exposure and Gain in the camera preview bar to persist and reapply values (including direct Pylon `exposure_time_us` saving), and synced preview controls with stored settings on open and on Settings updates.
+- Added a model confidence cut-off (**Conf**, `0.15`–`0.95`) in the camera preview bar, scoped the **Append** busy state with per-row confirmation/error notes, and removed the legacy preview **Save as reference** button and `save_detection_references` command while keeping the SQLite `dino_catalogue` workflow intact.
+- Added top-5 DINOv2 catalogue guesses (`suggest_catalogue_crop`, showing cosine score, IC, and description) above the free-text IC field in the **Save catalogue crop** dialog for unrecognized boxes.
+- Sized the UVC Focus slider to `150px`, hid focus and Auto controls when a Basler Pylon camera is active, and added a **References** button in the preview header opening the `dino_catalogue` view.
+- Prompted for the admin password before deleting an entire IC and its images from **Settings > Parts > View references**.
+
 ## 0.6.1
 
 - Added **Live Demo mode** to the operator view: admin-only `Live` button in the toolbar, preview-resolution detection loop with `Live` / `Live demo` status indicators, and ~1 second stillness tracking before running DINOv2 catalogue/reference matching on settled boxes while moving boxes remain plain detections (without BoM tally, barcode lookup, or results saving).

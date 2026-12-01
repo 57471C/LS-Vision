@@ -2,7 +2,7 @@
 
 Desktop application for verifying fastener kits on the bench using computer vision.
 
-Built with Tauri 2, SvelteKit, TypeScript, and Rust. Version 0.6.1. Inference is ONNX Runtime in the Rust process. The camera, barcode decode, and BoM lookup run there too.
+Built with Tauri 2, SvelteKit, TypeScript, and Rust. Version 0.6.2. Inference is ONNX Runtime in the Rust process. The camera, barcode decode, and BoM lookup run there too.
 
 ## What it does
 
@@ -35,10 +35,11 @@ In Settings > Training, use Update model to copy an `.onnx` file into the app da
 
 ## Project status
 
-Version 0.6.1 runs inference, the camera, barcode decode, and BoM lookup in the Tauri process. A `.pt` model shows a warning instead of detecting.
+Version 0.6.2 runs inference, the camera, barcode decode, and BoM lookup in the Tauri process. A `.pt` model shows a warning instead of detecting.
 
 Recent additions:
 
+- Added per-camera **Rotate 180°** (rotating preview, barcode, detect, and snapshot frames across Preview and Operator views), a preview **Save** button for exposure and gain with open/Settings sync, a preview **Conf** cut-off (`0.15`–`0.95`), UVC-only 150 px focus controls, a **References** button in the preview header, top-5 DINOv2 guesses in the Save catalogue crop dialog, scoped per-row **Append** status (replacing the legacy Save as reference button), and admin password confirmation when deleting a whole IC in View references.
 - Added an admin-only **Live Demo mode** to the operator view (preview-resolution live detection with ~1 s stillness-triggered DINOv2 matching on settled boxes, `Live` / `Live demo` indicators, and no BoM tally, barcode lookup, or results saving).
 - Settings > Camera > Preview now auto-hides the bottom control bar and includes a `Full res` / `Preview` toggle for full sensor resolution while setting camera scale.
 
@@ -51,7 +52,7 @@ Recent additions:
 - After a barcode is accepted, the operator page waits a motion delay (default 400 ms) before detection. The overlay marks surplus, near-miss, and rogue parts for display only. Hovering a finished detection box shows its measurement arrows and measured sizes. Out-of-spec arrows stay visible.
 - While detection runs, the operator camera and the camera preview show a green Detecting mark.
 - Settings > Training > Decoder is Auto, YOLO, or RF-DETR. Auto reads the file name and the ONNX outputs. An RF-DETR export is stretched and ImageNet-normalised. A YOLO graph keeps the letterbox decoder.
-- Settings > Camera > Preview, while admin is unlocked, draws a marquee on the detected still and saves that crop to the DINOv2 catalogue. A short press on a box still selects it. Crosshairs is optional, off by default, and shows the pointer in pixels and millimetres.
+- Settings > Camera > Preview, while admin is unlocked, draws a marquee on the detected still and saves that crop to the DINOv2 catalogue. Crosshairs is optional, off by default, and shows the pointer in pixels and millimetres.
 - Set scale and Measure draw a straight line with a 1px tick at each end. Saving camera settings keeps a stored scale and the detect regions when that save does not mention them.
 - Settings > Training > Update model copies an `.onnx` file into `%APPDATA%\studio.lean.ls-vision\models`. Dev and the installed app share that folder. A file that is not ONNX is refused, and a missing model is reported on the operator page.
 - The operator view draws a ROI marquee for part detection and for the barcode crop.

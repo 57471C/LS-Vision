@@ -5,11 +5,12 @@ Settings are stored in the `app_config` table of the results database (`results/
 ## Camera
 
 - **Camera type**: choose `UVC` (default) or `Basler Pylon`. When `Basler Pylon` is selected, `pylonSettings` controls (**Exposure time (µs)**, **Gain (dB)**, and **Pixel format**) appear and apply live on open Pylon streams.
+- **Rotate 180°**: per-camera checkbox persisted with the camera settings; when enabled, rotates preview, barcode, detection, and snapshot frames by 180° in both the preview window and operator view.
 - Select the camera and its mode.
 - **Display FPS**: 15, 20, 25, or 30. This is how often the preview canvas asks for a new JPEG. Capture stays at the camera's selected mode.
 - Preview JPEGs fit in 1280×720. Snapshots used for barcode decode and detection stay full resolution.
-- Focus, brightness, and contrast are stored as 0–100. Reset and Cancel restore the last loaded values. Save writes the camera block. Brightness and contrast are saved with the camera and are not sent to it. The preview Focus slider sets focus on the open camera and saves it here. Auto on that slider clears the saved value. The same preview sets exposure and gain.
-- Preview opens a window for the selected camera.
+- Focus, brightness, and contrast are stored as 0–100. Reset and Cancel restore the last loaded values. Save writes the camera block. Brightness and contrast are saved with the camera and are not sent to it. For UVC cameras, the preview Focus slider (`150 px`) sets focus on the open camera and saves it here, and Auto clears the saved manual value; for Basler Pylon cameras, Focus and Auto are hidden in the preview. The preview sets exposure and gain temporarily until its **Save** button stores them for that camera and reapplies them.
+- Preview opens a window for the selected camera, syncing the stored camera settings on open and on Settings changes, and includes a **References** button in the header.
 
 ## Capture
 
@@ -46,7 +47,7 @@ Fully replace catalogue is a checkbox on that same block. It is not saved. When 
 
 Cancel on the file dialog says "No file selected." A bad archive, a missing DINOv2 model, or a write error leaves the saved catalogue in place and shows an error toast. The same is true when a merge cannot read a crop that is already on this PC.
 
-View references lists every imported part and shows the generated size beside the description. Crops sit in a left-to-right wrap. A text field at the top filters by IC or description as you type. Each part shows its image count, for example "12 refs", and when the oldest crop was added. Click the IC to copy it. Identical files are marked Duplicate. Delete asks "Delete [IC] and all its reference images?" before it removes that part. A right-click on an image can reassign it or delete it, and several images can be selected and changed together. Drag an image to reorder it, or set one as primary. A tolerance beside a dimension is saved for that part in `app_config` and does not change the part rows. A missing or empty catalogue says "No references loaded." A filter with no hits says "No matches."
+View references lists every imported part and shows the generated size beside the description. Crops sit in a left-to-right wrap. A text field at the top filters by IC or description as you type. Each part shows its image count, for example "12 refs", and when the oldest crop was added. Click the IC to copy it. Identical files are marked Duplicate. Delete asks "Delete [IC] and all its reference images?" and requires the admin password before it removes that part. A right-click on an image can reassign it or delete it, and several images can be selected and changed together. Drag an image to reorder it, or set one as primary. A tolerance beside a dimension is saved for that part in `app_config` and does not change the part rows. A missing or empty catalogue says "No references loaded." A filter with no hits says "No matches."
 
 The parent and child rules stay below that control.
 
