@@ -88,6 +88,13 @@ struct Detection {
         skip_serializing_if = "Option::is_none"
     )]
     dino_matches: Option<Vec<crate::catalog::DinoHit>>,
+    /// Simplified SAM 2.1 mask outline in sensor pixels. Preview Detect only when layer 3 is on.
+    #[serde(
+        default,
+        rename = "samOutline",
+        skip_serializing_if = "Option::is_none"
+    )]
+    sam_outline: Option<Vec<[f64; 2]>>,
     /// YOLO class index. Not part of the detect payload. Class 3 is a label.
     #[serde(skip)]
     class_id: usize,
@@ -1023,6 +1030,7 @@ fn detections_from_output(
             two_pass: None,
             metrology: None,
             dino_matches: None,
+            sam_outline: None,
             class_id: item.class_id,
         });
         items.push(DetectedItem {
@@ -1706,6 +1714,7 @@ fn decoded_from_rfdetr(
             two_pass: None,
             metrology: None,
             dino_matches: None,
+            sam_outline: None,
             class_id: item.class_id,
         });
         items.push(DetectedItem {
@@ -1950,6 +1959,17 @@ fn raw_rgb(frame: &RawFrame) -> Result<(&[u8], u32, u32), String> {
     Ok((&frame.data[..expected], frame.width, frame.height))
 }
 
+fn apply_sam_outlines(rgb: &[u8], width: u32, height: u32, detections: &mut [Detection]) {
+    if detections.is_empty() || !crate::sam::is_loaded() {
+        return;
+    }
+    let boxes: Vec<[i32; 4]> = detections.iter().map(|item| item.bbox).collect();
+    let outlines = crate::sam::outline_boxes(rgb, width, height, &boxes);
+    for (detection, outline) in detections.iter_mut().zip(outlines) {
+        detection.sam_outline = outline;
+    }
+}
+
 fn detect_pixels(
     rgb: &[u8],
     width: u32,
@@ -1959,6 +1979,7 @@ fn detect_pixels(
     active_bom_ics: Option<Vec<String>>,
     confidence_override: Option<f32>,
     dino_feedback: bool,
+    sam_outlines: bool,
 ) -> Result<Value, String> {
     let root = match local_config::project_root() {
         Ok(root) => root,
@@ -2030,6 +2051,9 @@ fn detect_pixels(
                         height,
                         &mut found.detections,
                     ));
+                    if sam_outlines && crate::sam::is_loaded() && !found.detections.is_empty() {
+                        apply_sam_outlines(rgb, width, height, &mut found.detections);
+                    }
                     Ok(detection_value(found, dinov2, catalog))
                 }
                 Err(message) => Ok(failure(&model_status_message(&message))),
@@ -2043,7 +2067,13 @@ fn detect_pixels(
         }
         DetectPlan::Slots(slots) => slots,
     };
-    let mut rows = Vec::with_capacity(slots.len());
+    struct SlotResult {
+        slot: i32,
+        found: Inference,
+        dinov2: Vec<String>,
+        catalog: Vec<String>,
+    }
+    let mut slot_results = Vec::with_capacity(slots.len());
     for (slot, roi) in slots {
         match run_inference(
             &path,
@@ -2081,14 +2111,37 @@ fn detect_pixels(
                     height,
                     &mut found.detections,
                 ));
-                let mut row = detection_value(found, dinov2, catalog);
-                if let Some(object) = row.as_object_mut() {
-                    object.insert("slot".to_string(), json!(slot));
-                }
-                rows.push(row);
+                slot_results.push(SlotResult {
+                    slot,
+                    found,
+                    dinov2,
+                    catalog,
+                });
             }
             Err(message) => return Ok(failure(&model_status_message(&message))),
         }
+    }
+    if sam_outlines && crate::sam::is_loaded() {
+        let all_boxes: Vec<[i32; 4]> = slot_results
+            .iter()
+            .flat_map(|entry| entry.found.detections.iter().map(|item| item.bbox))
+            .collect();
+        if !all_boxes.is_empty() {
+            let mut outlines = crate::sam::outline_boxes(rgb, width, height, &all_boxes).into_iter();
+            for entry in &mut slot_results {
+                for detection in &mut entry.found.detections {
+                    detection.sam_outline = outlines.next().flatten();
+                }
+            }
+        }
+    }
+    let mut rows = Vec::with_capacity(slot_results.len());
+    for entry in slot_results {
+        let mut row = detection_value(entry.found, entry.dinov2, entry.catalog);
+        if let Some(object) = row.as_object_mut() {
+            object.insert("slot".to_string(), json!(entry.slot));
+        }
+        rows.push(row);
     }
     if hold_references {
         crate::dinov2::hold_frame(rgb, width, height);
@@ -2270,6 +2323,7 @@ fn detect_raw(
     active_bom_ics: Option<Vec<String>>,
     confidence_override: Option<f32>,
     dino_feedback: bool,
+    sam_outlines: bool,
 ) -> Result<Value, String> {
     let Some(frame) = frame else {
         return Ok(failure("No frame"));
@@ -2287,6 +2341,7 @@ fn detect_raw(
         active_bom_ics,
         confidence_override,
         dino_feedback,
+        sam_outlines,
     )
 }
 
@@ -2297,6 +2352,7 @@ fn detect_encoded(
     active_bom_ics: Option<Vec<String>>,
     confidence_override: Option<f32>,
     dino_feedback: bool,
+    sam_outlines: bool,
 ) -> Result<Value, String> {
     let bytes = match payload_bytes(text) {
         Ok(bytes) => bytes,
@@ -2315,6 +2371,7 @@ fn detect_encoded(
         active_bom_ics,
         confidence_override,
         dino_feedback,
+        sam_outlines,
     )
 }
 
@@ -2327,6 +2384,7 @@ pub async fn detect_image(
     active_bom_ics: Option<Vec<String>>,
     confidence: Option<f64>,
     dino_feedback: Option<bool>,
+    sam_outlines: Option<bool>,
 ) -> Result<Value, String> {
     // Test mode passes the chosen file. A live detect leaves this empty and
     // uses the raw frame stored by capture_snapshot. Saving references stores
@@ -2335,10 +2393,12 @@ pub async fn detect_image(
     // The same call keeps this RGB frame so a marquee can embed one crop without YOLO.
     // An optional confidence is the preview cutoff. The operator call omits it.
     // `dinoFeedback` asks for the top catalogue ICs on an RF-DETR preview.
-    // The operator barcode call omits it, so that payload stays the same.
+    // `samOutlines` runs SAM 2.1 box-prompted mask outlining for preview layer 3.
+    // The operator barcode call omits both, so that payload stays the same.
     let capture_references = capture_references.unwrap_or(false);
     let hold_references = hold_references.unwrap_or(false);
     let dino_feedback = dino_feedback.unwrap_or(false);
+    let sam_outlines = sam_outlines.unwrap_or(false);
     let confidence = confidence.and_then(|value| {
         if value.is_finite() {
             Some(value as f32)
@@ -2355,6 +2415,7 @@ pub async fn detect_image(
                 active_bom_ics,
                 confidence,
                 dino_feedback,
+                sam_outlines,
             )
         })
         .await
@@ -2372,6 +2433,7 @@ pub async fn detect_image(
             active_bom_ics,
             confidence,
             dino_feedback,
+            sam_outlines,
         )
     })
     .await
@@ -2964,6 +3026,7 @@ mod tests {
             two_pass: None,
             metrology: None,
             dino_matches: None,
+            sam_outline: None,
             class_id: 0,
         };
         let hidden = serde_json::to_value(&bare).unwrap();
@@ -3558,6 +3621,7 @@ mod tests {
             }),
             metrology: None,
             dino_matches: None,
+            sam_outline: None,
             class_id: 0,
         }
     }
@@ -3668,6 +3732,7 @@ mod tests {
                     two_pass: Some(crate::catalog::unrecognized_box(bbox)),
                     metrology: None,
                     dino_matches: None,
+                    sam_outline: None,
                     class_id: 0,
                 },
                 matched_box(bbox, "FAST-00124"),
@@ -3822,5 +3887,61 @@ mod tests {
             "same-class {best_same:.4} did not beat {reference_ic} vs {} {wrong_score:.4}",
             wrong.ic
         );
+    }
+
+    #[test]
+    fn sam_outlines_only_attach_when_requested_and_models_loaded() {
+        let _sam_hold = crate::sam::lock_for_test();
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest.parent().expect("project root");
+        let image = root.join("vision").join("test-images").join("Example3.jpg");
+        let Some(model) = rfdetr_model_path().or_else(|| {
+            let best = root.join("vision").join("models").join("best.onnx");
+            best.is_file().then_some(best)
+        }) else {
+            eprintln!("skip: no detector ONNX available for sam_outlines test");
+            return;
+        };
+        if !image.is_file() {
+            eprintln!("skip: Example3.jpg is not in the checkout");
+            return;
+        }
+        let bytes = std::fs::read(&image).unwrap();
+        let (rgb, width, height) = decode_rgb(&bytes).unwrap();
+        let (mut detections, _) = run_model(&model, &rgb, width, height, None, 0.45).unwrap();
+        assert!(!detections.is_empty(), "expected detections on Example3.jpg");
+
+        // When SAM is unloaded, apply_sam_outlines leaves samOutline absent.
+        let missing = std::env::temp_dir().join("ls-vision-detect-sam-unloaded");
+        let _ = crate::sam::load_from_paths(
+            &missing.join(crate::sam::ENCODER_FILE),
+            &missing.join(crate::sam::DECODER_FILE),
+        );
+        apply_sam_outlines(&rgb, width, height, &mut detections);
+        assert!(detections.iter().all(|item| item.sam_outline.is_none()));
+        let without_sam = serde_json::to_value(&detections[0]).unwrap();
+        assert!(without_sam.get("samOutline").is_none());
+
+        // When SAM models are present, apply_sam_outlines attaches polygon outlines.
+        let (enc, dec) = crate::sam::resolve_model_paths(
+            std::env::current_exe().ok().as_deref(),
+            None,
+            &manifest,
+        );
+        if !enc.is_file() || !dec.is_file() {
+            eprintln!("skip: SAM models not present");
+            return;
+        }
+        let status = crate::sam::load_from_paths(&enc, &dec);
+        assert!(status.loaded, "{}", status.message);
+        let mut subset: Vec<Detection> = detections.into_iter().take(2).collect();
+        apply_sam_outlines(&rgb, width, height, &mut subset);
+        assert!(subset.iter().any(|item| {
+            item.sam_outline
+                .as_ref()
+                .is_some_and(|poly| poly.len() >= 3)
+        }));
+        let with_sam = serde_json::to_value(&subset[0]).unwrap();
+        assert!(with_sam.get("samOutline").is_some());
     }
 }

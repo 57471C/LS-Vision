@@ -17,6 +17,7 @@ export type PreviewBox = {
 	twoPass: unknown;
 	metrology: unknown;
 	dinoMatches: PreviewDinoMatch[];
+	samOutline: [number, number][];
 	slot: number | null;
 	index: number;
 };
@@ -50,6 +51,17 @@ function finite(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value);
 }
 
+function readSamOutline(value: unknown): [number, number][] {
+	if (!Array.isArray(value)) return [];
+	const points: [number, number][] = [];
+	for (const point of value) {
+		if (!Array.isArray(point) || point.length < 2) continue;
+		const [x, y] = point;
+		if (finite(x) && finite(y)) points.push([x, y]);
+	}
+	return points.length >= 3 ? points : [];
+}
+
 function slotNumber(value: unknown): number | null {
 	if (typeof value !== "number" || !Number.isInteger(value)) return null;
 	if (value < 1 || value > 4) return null;
@@ -70,6 +82,7 @@ function boxFrom(
 		twoPass?: unknown;
 		metrology?: unknown;
 		dinoMatches?: unknown;
+		samOutline?: unknown;
 	};
 	const bbox = Array.isArray(row.bbox) ? row.bbox : [];
 	if (bbox.length < 4) return null;
@@ -88,6 +101,7 @@ function boxFrom(
 		twoPass: row.twoPass,
 		metrology: row.metrology,
 		dinoMatches: readDinoMatches(row.dinoMatches),
+		samOutline: readSamOutline(row.samOutline),
 		slot,
 		index,
 	};

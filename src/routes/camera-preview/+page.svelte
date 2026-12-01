@@ -151,7 +151,9 @@ let snapshotSaved = "";
 let referencesOpen = false;
 let referencesEpoch = 0;
 
-type DetectMark = PreviewDetectionMark;
+type DetectMark = PreviewDetectionMark & {
+	samOutline: [number, number][];
+};
 
 type Region = {
 	x: number;
@@ -196,7 +198,7 @@ let detectMarks: DetectMark[] = [];
 let detectNote = "";
 let admin = false;
 let matchThreshold = 0.7;
-let captureMark: DetectMark | null = null;
+let captureMark: PreviewDetectionMark | null = null;
 let captureIc = "";
 let captureImage = "";
 let captureBusy = false;
@@ -256,16 +258,44 @@ let loadedW = 0;
 let loadedH = 0;
 let imageError = "";
 let imageLoadId = 0;
+let samAvailable = false;
 let layers: PreviewLayers = defaultPreviewLayers();
 
 function toggleLayer(slot: number) {
-	const next = togglePreviewLayer(layers, slot);
+	const next = togglePreviewLayer(layers, slot, samAvailable);
 	if (next === layers) return;
 	layers = next;
 	try {
 		sessionStorage.setItem(PREVIEW_LAYERS_KEY, serializePreviewLayers(next));
 	} catch {
 		// Session storage may be unavailable. Keep the in-memory layer state.
+	}
+}
+
+async function refreshSamStatus() {
+	try {
+		const status = await invoke<{ loaded?: unknown }>("sam_status");
+		if (closed) return;
+		if (status?.loaded === true) {
+			samAvailable = true;
+			let savedSam = false;
+			try {
+				savedSam = readPreviewLayers(
+					sessionStorage.getItem(PREVIEW_LAYERS_KEY),
+					true,
+				).sam;
+			} catch {
+				savedSam = false;
+			}
+			layers = { ...layers, sam: savedSam };
+			return;
+		}
+	} catch {
+		if (closed) return;
+	}
+	samAvailable = false;
+	if (layers.sam) {
+		layers = { ...layers, sam: false };
 	}
 }
 
@@ -1806,6 +1836,7 @@ function readDetections(rows: PreviewBox[]): DetectMark[] {
 			sensor: [x1, y1, x2, y2],
 			catalogueMiss: catalogueMiss(row.twoPass, matchThreshold),
 			dinoMatches: row.dinoMatches,
+			samOutline: row.samOutline,
 			metrologyNote: mismatchNote(row.metrology),
 			metrologyMismatch:
 				readMetrologyResult(row.metrology)?.status === "DIMENSION_MISMATCH",
@@ -1833,6 +1864,7 @@ function scaleMarks(
 		y: mark.y * sy,
 		w: mark.w * sx,
 		h: mark.h * sy,
+		samOutline: mark.samOutline.map(([px, py]) => [px * sx, py * sy]),
 		spans: mark.spans.map((span) => ({
 			...span,
 			x1: span.x1 * sx,
@@ -1924,6 +1956,7 @@ async function runDetect() {
 	}
 	const gen = ++detectGeneration;
 	const camera = index;
+	const wantSam = samAvailable && layers.sam;
 	detectBusy = true;
 	detectNote = "";
 	selectedMarkIndex = null;
@@ -1945,6 +1978,7 @@ async function runDetect() {
 				holdReferences: true,
 				confidence: detectConfidence,
 				dinoFeedback: true,
+				samOutlines: wantSam,
 			});
 			if (
 				closed ||
@@ -1979,6 +2013,7 @@ async function runDetect() {
 				holdReferences: true,
 				confidence: detectConfidence,
 				dinoFeedback: true,
+				samOutlines: wantSam,
 			});
 			if (
 				closed ||
@@ -2089,7 +2124,10 @@ function readAdmin(params: URLSearchParams): boolean {
 	return params.get("admin") === "1";
 }
 
-async function loadCatalogueSuggestions(mark: DetectMark, gen: number) {
+async function loadCatalogueSuggestions(
+	mark: PreviewDetectionMark,
+	gen: number,
+) {
 	try {
 		const hits = await invoke<unknown>("suggest_catalogue_crop", {
 			x1: mark.sensor[0],
@@ -2108,7 +2146,7 @@ async function loadCatalogueSuggestions(mark: DetectMark, gen: number) {
 	}
 }
 
-async function openCatalogueCapture(mark: DetectMark) {
+async function openCatalogueCapture(mark: PreviewDetectionMark) {
 	if (!mark.catalogueMiss) return;
 	selectedMarkIndex = mark.index;
 	const gen = ++captureGen;
@@ -2168,14 +2206,14 @@ async function saveCatalogueCrop() {
 	}
 }
 
-function selectedIc(mark: DetectMark): string {
+function selectedIc(mark: PreviewDetectionMark): string {
 	const picked = chosenIc[String(mark.index)];
 	if (picked && mark.dinoMatches.some((hit) => hit.ic === picked))
 		return picked;
 	return mark.dinoMatches[0]?.ic ?? "";
 }
 
-function selectedMatch(mark: DetectMark): DinoMatch | undefined {
+function selectedMatch(mark: PreviewDetectionMark): DinoMatch | undefined {
 	const ic = selectedIc(mark);
 	return mark.dinoMatches.find((hit) => hit.ic === ic);
 }
@@ -2195,7 +2233,7 @@ function chooseMatch(markIndex: number, event: Event) {
 	}
 }
 
-async function assignAs(mark: DetectMark, ic: string) {
+async function assignAs(mark: PreviewDetectionMark, ic: string) {
 	if (assignBusyIndex !== null || ic.trim().length === 0) return;
 	selectedMarkIndex = mark.index;
 	const gen = ++assignGen;
@@ -2424,6 +2462,7 @@ onMount(() => {
 	const observer = new ResizeObserver(() => fitFrame());
 	if (viewportEl) observer.observe(viewportEl);
 	void refreshModel();
+	void refreshSamStatus();
 	void loadInitialSettings().then(() => {
 		if (generation === 0 && !loadedImage) void runPreview(generation);
 	});
@@ -2611,11 +2650,15 @@ onDestroy(() => {
 				</button>
 				<button
 					type="button"
-					class="inline-flex h-6 w-6 cursor-not-allowed items-center justify-center border text-[11px] font-semibold {layerSquareClass(false, false)}"
-					disabled
-					aria-label="SAM (reserved)"
-					title="3: SAM (reserved)"
+					class="inline-flex h-6 w-6 items-center justify-center border text-[11px] font-semibold {samAvailable
+						? 'cursor-pointer'
+						: 'cursor-not-allowed'} {layerSquareClass(layers.sam, samAvailable)}"
+					disabled={!samAvailable}
+					aria-pressed={samAvailable ? layers.sam : undefined}
+					aria-label={samAvailable ? "SAM mask outlines" : "SAM (unavailable)"}
+					title={samAvailable ? "3: SAM mask outlines" : "3: SAM (unavailable)"}
 					data-layer-toggle="3"
+					on:click={() => toggleLayer(3)}
 				>
 					3
 				</button>
@@ -2784,7 +2827,7 @@ onDestroy(() => {
 				style:transform="translate({panX}px, {panY}px) scale({zoom})"
 				style:transform-origin="0 0"
 			/>
-			{#if layers.yolo || layers.metrology}
+			{#if layers.yolo || layers.metrology || layers.sam}
 				<svg
 					class="pointer-events-none absolute"
 					style:left="{fitLeft}px"
@@ -2798,6 +2841,18 @@ onDestroy(() => {
 					aria-hidden="true"
 				>
 					{#each detectMarks as mark, markIndex (`${markIndex}:${mark.ic}`)}
+						{#if layers.sam && mark.samOutline.length >= 3}
+							<polygon
+								points={mark.samOutline.map(([px, py]) => `${px},${py}`).join(" ")}
+								fill="none"
+								stroke="#22d3ee"
+								stroke-width="2"
+								stroke-linejoin="round"
+								vector-effect="non-scaling-stroke"
+								pointer-events="none"
+								data-sam-outline={mark.ic}
+							/>
+						{/if}
 						{#if layers.yolo}
 							{#if selectedMarkIndex === mark.index}
 								<rect
