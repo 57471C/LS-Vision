@@ -146,18 +146,33 @@ check(
 
 const toggledYolo = togglePreviewLayer(initialLayers, 1);
 const toggledBoth = togglePreviewLayer(toggledYolo, 2);
-const toggledSam = togglePreviewLayer(toggledBoth, 3);
+const toggledSamUnavailable = togglePreviewLayer(toggledBoth, 3);
 check(
-	"layer keys 1 and 2 toggle yolo and metrology while 3 is reserved",
+	"layer keys 1 and 2 toggle yolo and metrology while 3 stays off when unavailable",
 	!toggledYolo.yolo &&
 		toggledYolo.metrology &&
 		!toggledBoth.yolo &&
 		!toggledBoth.metrology &&
-		toggledSam === toggledBoth,
+		toggledSamUnavailable === toggledBoth,
+);
+
+const toggledSamAvailable = togglePreviewLayer(toggledYolo, 3, true);
+const toggledSamOff = togglePreviewLayer(toggledSamAvailable, 3, true);
+check(
+	"layer key 3 toggles sam when available",
+	toggledSamAvailable.sam && !toggledSamOff.sam,
 );
 
 const roundTrippedLayers = readPreviewLayers(
 	serializePreviewLayers(toggledYolo),
+);
+const roundTrippedSam = readPreviewLayers(
+	serializePreviewLayers(toggledSamAvailable),
+	true,
+);
+const samIgnoredWhenUnavailable = readPreviewLayers(
+	serializePreviewLayers(toggledSamAvailable),
+	false,
 );
 const fallbackLayers = readPreviewLayers("{not-json");
 check(
@@ -165,6 +180,8 @@ check(
 	!roundTrippedLayers.yolo &&
 		roundTrippedLayers.metrology &&
 		!roundTrippedLayers.sam &&
+		roundTrippedSam.sam &&
+		!samIgnoredWhenUnavailable.sam &&
 		fallbackLayers.yolo &&
 		fallbackLayers.metrology &&
 		!fallbackLayers.sam,

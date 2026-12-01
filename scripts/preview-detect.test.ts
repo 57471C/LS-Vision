@@ -106,6 +106,37 @@ check(
 		dinoBox?.ic === "ACH01",
 );
 
+const samBoxes = detectionsFromBody({
+	detections: [
+		{
+			ic: "BOLT",
+			confidence: 0.7,
+			bbox: [0, 0, 20, 20],
+			samOutline: [
+				[2, 2],
+				[18, 2],
+				[18, 18],
+				[2, 18],
+			],
+		},
+		{
+			ic: "NUT",
+			confidence: 0.6,
+			bbox: [30, 30, 50, 50],
+			samOutline: [
+				[1, 1],
+				[2, 2],
+			],
+		},
+	],
+});
+check(
+	"sam outline keeps valid polygons and drops short or missing ones",
+	samBoxes[0]?.samOutline.length === 4 &&
+		samBoxes[1]?.samOutline.length === 0 &&
+		full[0]?.samOutline.length === 0,
+);
+
 if (failed > 0) {
 	console.error(`${failed} failed`);
 	process.exit(1);

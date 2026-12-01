@@ -14,18 +14,23 @@ export function defaultPreviewLayers(): PreviewLayers {
 	};
 }
 
-/** Toggle layer 1 (YOLO) or 2 (OpenCV metrology). Layer 3 (SAM) is reserved. */
+/** Toggle layer 1 (YOLO), 2 (OpenCV metrology), or 3 (SAM when available). */
 export function togglePreviewLayer(
 	layers: PreviewLayers,
 	slot: number,
+	samAvailable = false,
 ): PreviewLayers {
 	if (slot === 1) return { ...layers, yolo: !layers.yolo };
 	if (slot === 2) return { ...layers, metrology: !layers.metrology };
+	if (slot === 3 && samAvailable) return { ...layers, sam: !layers.sam };
 	return layers;
 }
 
 /** Restore session layer visibility, falling back to defaults on missing or invalid JSON. */
-export function readPreviewLayers(raw: string | null): PreviewLayers {
+export function readPreviewLayers(
+	raw: string | null,
+	samAvailable = false,
+): PreviewLayers {
 	const defaults = defaultPreviewLayers();
 	if (!raw) return defaults;
 	try {
@@ -39,7 +44,8 @@ export function readPreviewLayers(raw: string | null): PreviewLayers {
 				typeof parsed.metrology === "boolean"
 					? parsed.metrology
 					: defaults.metrology,
-			sam: false,
+			sam:
+				samAvailable && typeof parsed.sam === "boolean" ? parsed.sam : false,
 		};
 	} catch {
 		return defaults;
@@ -50,6 +56,7 @@ export function serializePreviewLayers(layers: PreviewLayers): string {
 	return JSON.stringify({
 		yolo: layers.yolo,
 		metrology: layers.metrology,
+		sam: layers.sam,
 	});
 }
 
