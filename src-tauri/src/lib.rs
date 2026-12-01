@@ -11,6 +11,7 @@ mod frame;
 mod inference;
 mod inference_ep;
 mod local_config;
+mod marker;
 mod metrology;
 mod part_size;
 mod results;
@@ -51,6 +52,8 @@ pub fn run() {
             local_config::open_models_folder,
             local_config::set_active_model,
             local_config::update_model,
+            marker::list_marker_models,
+            marker::download_marker_model,
             bom::load_bom_json,
             bom::post_bom_api,
             bom::post_inventory_descriptions,

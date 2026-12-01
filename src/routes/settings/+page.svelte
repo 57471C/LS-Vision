@@ -49,6 +49,9 @@ import DatabaseSection, {
 	type BomSource,
 	type MssqlFields,
 } from "$lib/settings/DatabaseSection.svelte";
+import MarkerModelsModal, {
+	type MarkerModelItem,
+} from "$lib/settings/MarkerModelsModal.svelte";
 import ReferencesModal from "$lib/settings/ReferencesModal.svelte";
 
 const DEV_PASSWORD = "admin";
@@ -129,6 +132,19 @@ let modelNotice = "";
 let savingModel = false;
 let updatingModel = false;
 let modelsFolder = "";
+const DEFAULT_MARKER_URL = "http://marker:8080";
+let markerBaseUrl = DEFAULT_MARKER_URL;
+let markerKey = "";
+let markerSettingsGeneration = 0;
+let markerModels: MarkerModelItem[] = [];
+let markerModalOpen = false;
+let markerLoading = false;
+let markerDownloading = "";
+let markerDownloadDone = 0;
+let markerDownloadTotal: number | null = null;
+let markerError = "";
+let markerModalError = "";
+let stopMarkerProgressListen: (() => void) | null = null;
 let updatingReferences = false;
 let catalogueOpen = false;
 let catalogueEpoch = 0;
@@ -672,6 +688,21 @@ async function openModelsFolder() {
 	}
 }
 
+async function loadMarkerSettings() {
+	const generation = markerSettingsGeneration;
+	try {
+		const data = await loadDocument();
+		if (generation !== markerSettingsGeneration) return;
+		const marker = objectField(data.marker);
+		const savedUrl =
+			typeof marker.baseUrl === "string" ? marker.baseUrl.trim() : "";
+		markerBaseUrl = savedUrl || DEFAULT_MARKER_URL;
+		markerKey = typeof marker.key === "string" ? marker.key : "";
+	} catch {
+		// Leave defaults in place if config could not be read.
+	}
+}
+
 async function loadModel() {
 	try {
 		await loadModelFromRust();
@@ -679,6 +710,7 @@ async function loadModel() {
 		modelNotice = invokeError(err, "Could not load the model list");
 	}
 	await loadModelsFolder();
+	await loadMarkerSettings();
 	await loadConfidence();
 	await loadMatchThreshold();
 	await loadDinoModel();
@@ -1076,6 +1108,7 @@ async function persistCatalogDebug(enabled: boolean, generation: number) {
 function modelNoticeClass(text: string): string {
 	if (
 		text.startsWith("Updated ") ||
+		text.startsWith("Downloaded ") ||
 		text.startsWith("Saved.") ||
 		text === "No file selected."
 	) {
@@ -1351,6 +1384,127 @@ async function updateModel() {
 	} finally {
 		updatingModel = false;
 	}
+}
+
+function stopMarkerProgress() {
+	const stop = stopMarkerProgressListen;
+	stopMarkerProgressListen = null;
+	stop?.();
+}
+
+function readMarkerProgress(
+	payload: unknown,
+): { downloaded: number; total: number | null } | null {
+	if (!payload || typeof payload !== "object") return null;
+	const record = payload as Record<string, unknown>;
+	if (typeof record.downloaded !== "number" || !Number.isFinite(record.downloaded)) {
+		return null;
+	}
+	const total =
+		typeof record.total === "number" && Number.isFinite(record.total) && record.total > 0
+			? record.total
+			: null;
+	return { downloaded: record.downloaded, total };
+}
+
+async function persistMarkerSettings(baseUrl: string, key: string) {
+	try {
+		await storeDocument({
+			marker: {
+				baseUrl,
+				key,
+			},
+		});
+	} catch {
+		// Best-effort persistence for convenience; listing still proceeds.
+	}
+}
+
+async function listMarkerModels() {
+	if (markerLoading || markerDownloading) return;
+	const baseUrl = markerBaseUrl.trim() || DEFAULT_MARKER_URL;
+	const key = markerKey.trim();
+	markerSettingsGeneration += 1;
+	markerBaseUrl = baseUrl;
+	markerError = "";
+	markerModalError = "";
+	markerLoading = true;
+	void persistMarkerSettings(baseUrl, key);
+	try {
+		const list = await invokeRust<MarkerModelItem[]>("list_marker_models", {
+			baseUrl,
+			key,
+		});
+		markerModels = Array.isArray(list) ? list : [];
+		markerModalOpen = true;
+	} catch (err: unknown) {
+		const message = invokeError(err, "Could not list models from Marker.");
+		if (markerModalOpen) {
+			markerModalError = message;
+		} else {
+			markerError = message;
+		}
+	} finally {
+		markerLoading = false;
+	}
+}
+
+async function downloadMarkerModel(item: MarkerModelItem) {
+	if (markerDownloading || markerLoading) return;
+	const baseUrl = markerBaseUrl.trim() || DEFAULT_MARKER_URL;
+	const key = markerKey.trim();
+	markerDownloading = item.name;
+	markerDownloadDone = 0;
+	markerDownloadTotal = item.size > 0 ? item.size : null;
+	markerModalError = "";
+	stopMarkerProgress();
+	try {
+		const { listen } = await import("@tauri-apps/api/event");
+		stopMarkerProgressListen = await listen("marker-download-progress", (event) => {
+			const progress = readMarkerProgress(event.payload);
+			if (!progress) return;
+			markerDownloadDone = progress.downloaded;
+			if (progress.total !== null) {
+				markerDownloadTotal = progress.total;
+			}
+		});
+	} catch {
+		stopMarkerProgressListen = null;
+	}
+	try {
+		const data = await invokeRust<{
+			model?: unknown;
+			active?: unknown;
+			files?: unknown;
+			message?: unknown;
+		}>("download_marker_model", {
+			baseUrl,
+			key,
+			name: item.name,
+			downloadUrl: item.downloadUrl,
+		});
+		applyModel(data);
+		void loadPartClasses();
+		modelNotice =
+			typeof data.message === "string" && data.message
+				? data.message
+				: `Downloaded ${item.name}.`;
+		markerModalOpen = false;
+		markerError = "";
+	} catch (err: unknown) {
+		markerModalError = invokeError(err, `Could not download ${item.name}.`);
+	} finally {
+		stopMarkerProgress();
+		markerDownloading = "";
+		markerDownloadDone = 0;
+		markerDownloadTotal = null;
+	}
+}
+
+function closeMarkerModal() {
+	if (markerDownloading) return;
+	markerModalOpen = false;
+	markerModalError = "";
 }
 
 function showToast(message: string, kind: "ok" | "neutral" | "error") {
@@ -1674,6 +1828,12 @@ function closeReferences() {
 
 function onReferencesKey(event: KeyboardEvent) {
 	if (event.key !== "Escape") return;
+	if (markerModalOpen) {
+		event.preventDefault();
+		event.stopImmediatePropagation();
+		if (!markerDownloading) closeMarkerModal();
+		return;
+	}
 	if (cropPrompt) {
 		event.preventDefault();
 		event.stopImmediatePropagation();
@@ -3286,6 +3446,7 @@ onMount(() => {
 
 onDestroy(() => {
 	stopExtractEvents();
+	stopMarkerProgress();
 	cancelCameraApply();
 	cancelConfidenceSave();
 	if (toastTimer) clearTimeout(toastTimer);
@@ -4333,8 +4494,9 @@ onDestroy(() => {
 						<h2 id="settings-section-heading" class="text-lg font-semibold tracking-tight xl:col-span-2">
 							Training
 						</h2>
+						<div class="flex flex-col gap-4 border border-neutral-700 bg-neutral-900 p-4">
 						<form
-							class="flex flex-col gap-4 border border-neutral-700 bg-neutral-900 p-4"
+							class="flex flex-col gap-4"
 							on:submit|preventDefault={saveModel}
 						>
 							<fieldset class="flex flex-col gap-3">
@@ -4557,6 +4719,63 @@ onDestroy(() => {
 								<p class="break-all text-sm {modelNoticeClass(modelNotice)}">{modelNotice}</p>
 							{/if}
 						</form>
+						<details class="border-t border-neutral-800 pt-3">
+							<summary class="cursor-pointer select-none text-[11px] font-semibold uppercase tracking-widest text-neutral-300 hover:text-white">
+								From Marker
+							</summary>
+							<form
+								class="mt-3 flex flex-col gap-3"
+								on:submit|preventDefault={listMarkerModels}
+							>
+								<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+									<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
+										Base URL
+										<input
+											type="url"
+											class="border border-neutral-600 bg-neutral-950 px-3 py-2 font-mono text-sm font-medium normal-case tracking-normal text-neutral-100"
+											bind:value={markerBaseUrl}
+											on:input={() => {
+												markerSettingsGeneration += 1;
+												markerError = "";
+											}}
+											placeholder={DEFAULT_MARKER_URL}
+											autocomplete="off"
+											spellcheck="false"
+										/>
+									</label>
+									<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
+										Key
+										<input
+											type="text"
+											class="border border-neutral-600 bg-neutral-950 px-3 py-2 font-mono text-sm font-medium normal-case tracking-normal text-neutral-100"
+											bind:value={markerKey}
+											on:input={() => {
+												markerSettingsGeneration += 1;
+												markerError = "";
+											}}
+											autocomplete="off"
+											spellcheck="false"
+										/>
+									</label>
+								</div>
+								<div class="flex flex-wrap items-center gap-2">
+									<button
+										type="submit"
+										class="inline-flex min-h-11 w-fit items-center border border-neutral-600 bg-neutral-800 px-4 text-sm font-semibold text-neutral-100 disabled:border-neutral-700 disabled:bg-neutral-800 disabled:text-neutral-500"
+										disabled={markerLoading ||
+											Boolean(markerDownloading) ||
+											savingModel ||
+											updatingModel}
+									>
+										{markerLoading ? "Loading..." : "List models"}
+									</button>
+								</div>
+								{#if markerError && !markerModalOpen}
+									<p class="text-sm text-red-300">{markerError}</p>
+								{/if}
+							</form>
+						</details>
+						</div>
 						<div class="contents xl:flex xl:min-w-0 xl:flex-col xl:gap-4">
 						<form
 							class="flex flex-col gap-4 border border-neutral-700 bg-neutral-900 p-4"
@@ -4906,6 +5125,22 @@ onDestroy(() => {
 	onChooseCrop={chooseCrop}
 	onCancelCropLimits={cancelCropLimits}
 	onConfirmCropLimits={confirmCropLimits}
+/>
+
+<MarkerModelsModal
+	open={markerModalOpen}
+	baseUrl={markerBaseUrl.trim() || DEFAULT_MARKER_URL}
+	models={markerModels}
+	activeModel={modelActive}
+	localFiles={modelFiles}
+	loading={markerLoading}
+	downloadingName={markerDownloading}
+	downloadDone={markerDownloadDone}
+	downloadTotal={markerDownloadTotal}
+	error={markerModalError}
+	onRefresh={listMarkerModels}
+	onSelect={downloadMarkerModel}
+	onClose={closeMarkerModal}
 />
 
 {#if toastText}
