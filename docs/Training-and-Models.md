@@ -23,3 +23,8 @@ You can continue training from `best.pt` as new part ICs are added. Add those cl
 ## Test mode
 
 When enabled, manually enter a kit IC and pick a local image. Useful for demos and regression checks without a live camera.
+
+
+## SAM 2.1 (optional)
+
+On startup, Rust checks the same `models/` folder used by YOLO and DINOv2 for `sam2.1_hiera_base_plus.encoder.onnx` and `sam2.1_hiera_base_plus.decoder.onnx`. When both files are present, optional SAM 2.1 encoder and decoder sessions load for preview layer-3 contour outlines and SAM-contour metrology in **Settings > Capture > Metrology**. When either file is absent, the app starts and detects normally with SAM controls disabled.

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0
+
+- Added optional SAM 2.1 Base+ encoder and decoder session loading on startup (`sam2.1_hiera_base_plus.encoder.onnx` and `sam2.1_hiera_base_plus.decoder.onnx` in the models directory), keeping layer 3 disabled when either file is absent.
+- Added preview overlay layer toggles (`1` YOLO, `2` Metrology, `3` SAM) with box-prompted SAM 2.1 cyan contour outlines drawn on Preview Detect when layer 3 is enabled (visual only in preview).
+- Added **Use SAM outline for metrology** (`useSam`), optional **Mask threshold** (`samMaskThreshold`, default `0.0`), and **Contour simplification** (`samContourEpsilon`, default `0.004`) in **Settings > Capture > Metrology**, falling back automatically to the YOLO-box + margin path and preserving all per-IC catalogue tolerances.
+- Kept SAM metrology calipers and dimension labels anchored inside/around the SAM contour, and routed SAM measurements through each class's `diameter_rule` and `length_rule` (`part_size::measurement_rules`) so bolts measure shank diameter and under-head/overall length rather than head width.
+- Added non-blocking warnings on DINOv2 catalogue load and import when any class specifies an unrecognised `diameter_rule`, `length_rule`, `measurementMethod`, or fallback `type`, logged to stderr and surfaced in **Settings > Parts**.
+- Added a still image loader and draggable detections panel to **Settings > Camera > Preview**, tightened the preview control bars, and kept all preview overlays (`SAM`, YOLO boxes, calipers, crosshairs, ROI, and text/badges) at a fixed thin stroke width (`1.25 px`) and fixed screen-space scale across zoom levels.
+
 ## 0.6.2
 
 - Added a per-camera **Rotate 180°** checkbox in **Settings > Camera**, persisted with that camera's settings and rotating preview, barcode, detection, and snapshot frames by 180° in both the preview window and operator view.

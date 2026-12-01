@@ -2,7 +2,7 @@
 
 Desktop application for verifying fastener kits on the bench using computer vision.
 
-Built with Tauri 2, SvelteKit, TypeScript, and Rust. Version 0.6.2. Inference is ONNX Runtime in the Rust process. The camera, barcode decode, and BoM lookup run there too.
+Built with Tauri 2, SvelteKit, TypeScript, and Rust. Version 0.7.0. Inference is ONNX Runtime in the Rust process. The camera, barcode decode, and BoM lookup run there too.
 
 ## What it does
 
@@ -35,10 +35,11 @@ In Settings > Training, use Update model to copy an `.onnx` file into the app da
 
 ## Project status
 
-Version 0.6.2 runs inference, the camera, barcode decode, and BoM lookup in the Tauri process. A `.pt` model shows a warning instead of detecting.
+Version 0.7.0 runs inference, the camera, barcode decode, and BoM lookup in the Tauri process. A `.pt` model shows a warning instead of detecting.
 
 Recent additions:
 
+- Added optional SAM 2.1 Base+ sessions (`src-tauri/src/sam.rs`) for preview layer-3 cyan contours and contour-based metrology (**Use SAM outline for metrology**, mask threshold, contour simplification) with YOLO-box fallback, contour-contained calipers/labels, rule-aware SAM bolt shank/under-head measurement, non-blocking catalogue rule warnings on load/import, a preview still image loader and draggable detections panel, and constant thin (`1.25 px`) overlay strokes across zoom levels.
 - Added per-camera **Rotate 180°** (rotating preview, barcode, detect, and snapshot frames across Preview and Operator views), a preview **Save** button for exposure and gain with open/Settings sync, a preview **Conf** cut-off (`0.15`–`0.95`), UVC-only 150 px focus controls, a **References** button in the preview header, top-5 DINOv2 guesses in the Save catalogue crop dialog, scoped per-row **Append** status (replacing the legacy Save as reference button), and admin password confirmation when deleting a whole IC in View references.
 - Added an admin-only **Live Demo mode** to the operator view (preview-resolution live detection with ~1 s stillness-triggered DINOv2 matching on settled boxes, `Live` / `Live demo` indicators, and no BoM tally, barcode lookup, or results saving).
 - Settings > Camera > Preview now auto-hides the bottom control bar and includes a `Full res` / `Preview` toggle for full sensor resolution while setting camera scale.
