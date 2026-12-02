@@ -13,8 +13,10 @@ import PreviewModals from "$lib/camera-preview/PreviewModals.svelte";
 import {
 	assignActiveCamera,
 	type CameraDriverType,
+	type CropRoi,
 	readCameraExposureGain,
 	readCameraType,
+	readCropRoi,
 	readPylonSettings,
 	readUvcSettings,
 	retainCameraSettings,
@@ -244,6 +246,13 @@ let pendingScale: { pixels: number; width: number; height: number } | null =
 	null;
 let measureOn = false;
 let measureLine: ImageLine | null = null;
+let cropRoi: CropRoi | null = null;
+let croiMode = false;
+let croiDrawing = false;
+let croiOrigin = { x: 0, y: 0 };
+let croiDraft: Region | null = null;
+let croiSaving = false;
+let croiNotice = "";
 let crosshairs = false;
 let aim: Aim | null = null;
 let aimClient: { x: number; y: number } | null = null;
@@ -622,9 +631,11 @@ async function importCameraSettings(cameraIndex: number) {
 	let camSettings = settingsForCamera(null, cameraIndex);
 	let nextConfidence = DEFAULT_PREVIEW_CONFIDENCE;
 	try {
-		const config = await invoke<{ camera?: unknown; confidence?: unknown }>(
-			"load_local_config",
-		);
+		const config = await invoke<{
+			camera?: unknown;
+			confidence?: unknown;
+			cropRoi?: unknown;
+		}>("load_local_config");
 		nextType = readCameraType(config.camera);
 		camSettings = settingsForCamera(config.camera, cameraIndex);
 		stored = readStoredFocus(config.camera, cameraIndex);
@@ -632,6 +643,9 @@ async function importCameraSettings(cameraIndex: number) {
 		savedControls = readCameraExposureGain(config.camera, cameraIndex);
 		nextPylon = readPylonSettings(config.camera);
 		nextConfidence = readPreviewConfidence(config.confidence);
+		if (!croiMode && !croiSaving) {
+			cropRoi = readCropRoi(config.cropRoi);
+		}
 	} catch {
 		stored = null;
 	}
@@ -999,6 +1013,11 @@ function onKeyDown(event: KeyboardEvent) {
 		closeCatalogue();
 		return;
 	}
+	if (event.key === "Escape" && croiMode && !croiSaving) {
+		event.preventDefault();
+		cancelCroiMode();
+		return;
+	}
 	if (event.key === "Escape" && !snapshotOpen && detectImage) {
 		event.preventDefault();
 		clearDetect();
@@ -1060,13 +1079,13 @@ function eventOnFrame(event: Event): boolean {
 
 function previewPoint(event: PointerEvent): { x: number; y: number } | null {
 	const node = frameEl;
-	if (!node || detectW < 1 || detectH < 1) return null;
+	if (!node || overlayW < 1 || overlayH < 1) return null;
 	return imagePoint(
 		event.clientX,
 		event.clientY,
 		node.getBoundingClientRect(),
-		detectW,
-		detectH,
+		overlayW,
+		overlayH,
 	);
 }
 
@@ -1276,6 +1295,17 @@ function onPointerDown(event: PointerEvent) {
 		viewportEl?.setPointerCapture(event.pointerId);
 		return;
 	}
+	if (croiHit && !croiDrawing && eventOnFrame(event)) {
+		const point = previewPoint(event);
+		if (!point) return;
+		event.preventDefault();
+		croiDrawing = true;
+		croiNotice = "";
+		croiOrigin = point;
+		croiDraft = { x: point.x, y: point.y, w: 0, h: 0 };
+		viewportEl?.setPointerCapture(event.pointerId);
+		return;
+	}
 	if (!marqueeHit && detectHit && eventOnFrame(event)) {
 		const point = previewPoint(event);
 		const mark = point ? topMarkAt(detectMarks, point.x, point.y) : null;
@@ -1307,6 +1337,12 @@ function onPointerMove(event: PointerEvent) {
 		clampPan();
 		return;
 	}
+	if (croiDrawing) {
+		const point = previewPoint(event);
+		if (!point) return;
+		croiDraft = regionFrom(croiOrigin, point);
+		return;
+	}
 	if (!drawing) return;
 	const point = previewPoint(event);
 	if (!point) return;
@@ -1316,6 +1352,33 @@ function onPointerMove(event: PointerEvent) {
 function onPointerUp(event: PointerEvent) {
 	if (panning) {
 		panning = false;
+		return;
+	}
+	if (croiDrawing) {
+		croiDrawing = false;
+		const point = previewPoint(event);
+		const draft = point ? regionFrom(croiOrigin, point) : croiDraft;
+		croiDraft = null;
+		if (
+			!draft ||
+			draft.w < MIN_MARQUEE ||
+			draft.h < MIN_MARQUEE ||
+			overlayW < 1 ||
+			overlayH < 1
+		) {
+			croiNotice = "Drag a larger rectangle to set cROI.";
+			return;
+		}
+		const round4 = (v: number) => Math.round(v * 10000) / 10000;
+		const x = Math.max(0, Math.min(1, round4(draft.x / overlayW)));
+		const y = Math.max(0, Math.min(1, round4(draft.y / overlayH)));
+		const w = Math.max(0, Math.min(1 - x, round4(draft.w / overlayW)));
+		const h = Math.max(0, Math.min(1 - y, round4(draft.h / overlayH)));
+		if (w < 0.01 || h < 0.01) {
+			croiNotice = "Drag a larger rectangle to set cROI.";
+			return;
+		}
+		void saveCropRoi({ x, y, w, h });
 		return;
 	}
 	if (boxPress && !drawing) {
@@ -1361,6 +1424,8 @@ function onPointerUp(event: PointerEvent) {
 function onPointerCancel() {
 	drawing = false;
 	marqueeDraft = null;
+	croiDrawing = false;
+	croiDraft = null;
 	pressMark = null;
 	boxPress = null;
 	panning = false;
@@ -1517,6 +1582,10 @@ async function loadStillFile(file: File) {
 			return;
 		}
 		generation += 1;
+		croiMode = false;
+		croiDrawing = false;
+		croiDraft = null;
+		croiNotice = "";
 		loadedImage = dataUrl;
 		loadedName = file.name;
 		loadedW = bitmap.width;
@@ -1584,6 +1653,7 @@ async function runPreview(gen: number) {
 			const body = await invoke<PreviewBody>("capture_preview", {
 				index: current,
 				fullRes,
+				ignoreCrop: croiMode,
 			});
 			if (gen !== generation || current !== index || loadedImage) return;
 			if (body.status === "fail" || !body.image) {
@@ -1633,8 +1703,75 @@ function cancelScaleMode() {
 	}
 }
 
+function cancelCroiMode() {
+	if (!croiMode) return;
+	croiMode = false;
+	croiDrawing = false;
+	croiDraft = null;
+	croiNotice = "";
+	if (!loadedImage) {
+		generation += 1;
+		void runPreview(generation);
+	}
+}
+
+function toggleCroiMode() {
+	if (croiSaving || snapshotOpen || detectBusy || loadedImage) return;
+	if (croiMode) {
+		cancelCroiMode();
+		return;
+	}
+	cancelScaleMode();
+	measureOn = false;
+	measureLine = null;
+	clearDetect();
+	cancelDraft();
+	croiNotice = "";
+	croiDrawing = false;
+	croiDraft = null;
+	croiMode = true;
+	resetView();
+	generation += 1;
+	void runPreview(generation);
+}
+
+async function saveCropRoi(next: CropRoi | null) {
+	if (croiSaving) return;
+	croiSaving = true;
+	croiNotice = "";
+	try {
+		await invoke("save_local_config", { config: { cropRoi: next } });
+		if (closed) return;
+		cropRoi = next;
+		croiMode = false;
+		croiDrawing = false;
+		croiDraft = null;
+		clearDetect();
+		resetView();
+		const channel = new BroadcastChannel(PREVIEW_CHANNEL);
+		channel.postMessage({ cropRoi: next });
+		channel.close();
+		if (!loadedImage) {
+			generation += 1;
+			void runPreview(generation);
+		}
+	} catch (err: unknown) {
+		if (!closed) {
+			croiNotice = invokeMessage(err, "Could not save cROI.");
+		}
+	} finally {
+		croiSaving = false;
+	}
+}
+
+function clearCropRoi() {
+	if (croiSaving || snapshotOpen || detectBusy) return;
+	void saveCropRoi(null);
+}
+
 function toggleScaleMode() {
 	if (!admin) return;
+	cancelCroiMode();
 	cancelDraft();
 	if (scaleMode || scaleModal) {
 		cancelScaleMode();
@@ -1650,6 +1787,7 @@ function toggleScaleMode() {
 }
 
 function toggleMeasure() {
+	cancelCroiMode();
 	cancelDraft();
 	if (measureOn) {
 		measureOn = false;
@@ -1712,6 +1850,7 @@ async function confirmScale() {
 				pending.pixels,
 				pending.width,
 				pending.height,
+				cropRoi?.w ?? 1,
 			)
 		: null;
 	if (!next) {
@@ -1749,9 +1888,12 @@ function openReferences() {
 	referencesOpen = true;
 }
 
-$: scaleText = scale ? formatScale(scale, frameW) : "";
+$: activeCropW = croiMode ? 1 : (cropRoi?.w ?? 1);
+$: scaleText = scale ? formatScale(scale, frameW, activeCropW) : "";
 $: measureLabel = measureLine
-	? formatReadout(measureReadout(lineLength(measureLine), frameW, scale))
+	? formatReadout(
+			measureReadout(lineLength(measureLine), frameW, scale, activeCropW),
+		)
 	: "";
 $: lineActive =
 	(scaleMode || measureOn) &&
@@ -1763,6 +1905,19 @@ $: lineActive =
 	!panning;
 $: overlayW = detectImage && detectW > 0 ? detectW : frameW;
 $: overlayH = detectImage && detectH > 0 ? detectH : frameH;
+$: croiHit =
+	croiMode &&
+	painted &&
+	!loadedImage &&
+	!lineActive &&
+	!spaceDown &&
+	!(ctrlDown && zoom > 1) &&
+	!panning &&
+	!snapshotOpen &&
+	!referencesOpen &&
+	!scaleModal &&
+	!captureMark &&
+	!croiSaving;
 // The measure layer sits on the still. This flag is the drag surface, so a
 // detection box does not take the press and measuring keeps the line.
 $: marqueeHit =
@@ -1964,10 +2119,14 @@ async function refreshModel() {
 			model?: unknown;
 			matchThreshold?: unknown;
 			metrology?: unknown;
+			cropRoi?: unknown;
 		}>("load_local_config");
 		if (closed || loadId !== modelLoadId) return;
 		modelReady = activeOnnx(config.model, readNames(listed)).length > 0;
 		matchThreshold = readMatchThreshold(config.matchThreshold);
+		if (!croiMode && !croiSaving) {
+			cropRoi = readCropRoi(config.cropRoi);
+		}
 		const nextUseSam = readMetrology(config.metrology).useSam;
 		if (nextUseSam !== samUseSetting) {
 			samSessionOverride = null;
@@ -2638,6 +2797,31 @@ onDestroy(() => {
 			{/if}
 			<button
 				type="button"
+				class="inline-flex h-7 shrink-0 items-center border px-2 text-xs font-semibold disabled:opacity-50 {croiMode
+					? 'border-sky-400 bg-sky-500 text-neutral-950'
+					: 'border-neutral-600 bg-neutral-800 text-neutral-100'}"
+				aria-pressed={croiMode}
+				aria-label="Set cROI"
+				title={croiMode
+					? "Cancel crop ROI"
+					: "Draw a crop ROI on the live preview"}
+				disabled={!painted || Boolean(loadedImage) || snapshotOpen || detectBusy || croiSaving}
+				on:click={toggleCroiMode}
+			>
+				{croiMode ? "Cancel cROI" : "Set cROI"}
+			</button>
+			<button
+				type="button"
+				class="inline-flex h-7 shrink-0 items-center border border-neutral-600 bg-neutral-800 px-2 text-xs font-semibold text-neutral-100 disabled:opacity-50"
+				aria-label="Clear cROI"
+				title="Remove crop ROI and restore the full frame"
+				disabled={!cropRoi || snapshotOpen || detectBusy || croiSaving}
+				on:click={clearCropRoi}
+			>
+				Clear cROI
+			</button>
+			<button
+				type="button"
 				class="inline-flex h-7 shrink-0 items-center border border-neutral-600 bg-neutral-800 px-2 text-xs font-semibold text-neutral-100 disabled:opacity-50"
 				aria-label="Load image"
 				title="Load a JPG or PNG still into the preview"
@@ -2779,12 +2963,19 @@ onDestroy(() => {
 			</button>
 		</div>
 	</header>
-	{#if scaleMode}
+	{#if croiMode}
+		<p class="shrink-0 px-4 py-1 text-xs text-sky-200">
+			Drag a rectangle on the live preview to set the crop ROI. Press Escape to cancel.
+		</p>
+	{:else if scaleMode}
 		<p class="shrink-0 px-4 py-1 text-xs text-amber-200">Draw a straight line of a known length.</p>
 	{:else if measureOn}
 		<p class="shrink-0 px-4 py-1 text-xs {scale ? 'text-neutral-200' : 'text-amber-200'}">
 			{measureLabel || (scale ? "Draw a straight line to measure." : "No scale set for this camera. Draw a line to see pixels.")}
 		</p>
+	{/if}
+	{#if croiNotice}
+		<p class="shrink-0 px-4 py-1 text-xs text-amber-200">{croiNotice}</p>
 	{/if}
 	{#if snapshotSaved}
 		<p class="shrink-0 px-4 py-1 text-xs text-neutral-200">{snapshotSaved}</p>
@@ -2803,8 +2994,8 @@ onDestroy(() => {
 	<div
 		bind:this={viewportEl}
 		class="relative min-h-0 flex-1 select-none overflow-hidden bg-black"
-		class:cursor-crosshair={marqueeHit}
-		class:cursor-pointer={detectHit && !marqueeHit}
+		class:cursor-crosshair={marqueeHit || croiHit}
+		class:cursor-pointer={detectHit && !marqueeHit && !croiHit}
 		class:cursor-grab={panModifier && zoom > 1 && !panning}
 		class:cursor-grabbing={panning}
 		on:pointerdown={onPointerDown}
@@ -2846,9 +3037,9 @@ onDestroy(() => {
 			<div
 				bind:this={frameEl}
 				class="absolute z-[2] touch-none"
-				class:pointer-events-none={!marqueeHit && !detectHit}
-				class:cursor-crosshair={marqueeHit}
-				class:cursor-pointer={detectHit && !marqueeHit}
+				class:pointer-events-none={!marqueeHit && !detectHit && !croiHit}
+				class:cursor-crosshair={marqueeHit || croiHit}
+				class:cursor-pointer={detectHit && !marqueeHit && !croiHit}
 				style:left="{fitLeft + panX}px"
 				style:top="{fitTop + panY}px"
 				style:width="{fitW * zoom}px"
@@ -2857,13 +3048,44 @@ onDestroy(() => {
 				data-marquee-hit={marqueeHit ? "true" : "false"}
 				data-catalogue-hit={detectHit ? "true" : "false"}
 			>
-				{#if overlayW > 0 && overlayH > 0 && (shownMarquee || (crosshairs && aim))}
+				{#if overlayW > 0 && overlayH > 0 && (croiMode || shownMarquee || (crosshairs && aim))}
 					<svg
 						class="pointer-events-none absolute inset-0 h-full w-full"
 						viewBox="0 0 {overlayW} {overlayH}"
 						preserveAspectRatio="none"
 						aria-hidden="true"
 					>
+						{#if croiMode && croiDraft}
+							<rect x="0" y="0" width={overlayW} height={croiDraft.y} fill="rgba(0, 0, 0, 0.5)" />
+							<rect x="0" y={croiDraft.y + croiDraft.h} width={overlayW} height={Math.max(0, overlayH - croiDraft.y - croiDraft.h)} fill="rgba(0, 0, 0, 0.5)" />
+							<rect x="0" y={croiDraft.y} width={croiDraft.x} height={croiDraft.h} fill="rgba(0, 0, 0, 0.5)" />
+							<rect x={croiDraft.x + croiDraft.w} y={croiDraft.y} width={Math.max(0, overlayW - croiDraft.x - croiDraft.w)} height={croiDraft.h} fill="rgba(0, 0, 0, 0.5)" />
+							<rect
+								x={croiDraft.x}
+								y={croiDraft.y}
+								width={croiDraft.w}
+								height={croiDraft.h}
+								fill="none"
+								stroke="#38bdf8"
+								stroke-width={OVERLAY_STROKE_PX}
+								stroke-dasharray="6 3"
+								vector-effect="non-scaling-stroke"
+								data-croi-draft
+							/>
+						{:else if croiMode && cropRoi}
+							<rect
+								x={cropRoi.x * overlayW}
+								y={cropRoi.y * overlayH}
+								width={cropRoi.w * overlayW}
+								height={cropRoi.h * overlayH}
+								fill="rgba(56, 189, 248, 0.08)"
+								stroke="#38bdf8"
+								stroke-width={OVERLAY_STROKE_PX}
+								stroke-dasharray="6 3"
+								vector-effect="non-scaling-stroke"
+								data-croi-current
+							/>
+						{/if}
 						{#if crosshairs && aim}
 							<line
 								x1={aim.x}
@@ -3096,12 +3318,12 @@ onDestroy(() => {
 				style:top="{aim.top}px"
 				data-crosshair-readout
 			>
-				x {formatPxMm(aim.x, overlayW, scale)}<br />
-				y {formatPxMm(aim.y, overlayW, scale)}
+				x {formatPxMm(aim.x, overlayW, scale, activeCropW)}<br />
+				y {formatPxMm(aim.y, overlayW, scale, activeCropW)}
 				{#if drawing && marqueeDraft}
 					<br />
-					w {formatPxMm(marqueeDraft.w, overlayW, scale)}<br />
-					h {formatPxMm(marqueeDraft.h, overlayW, scale)}
+					w {formatPxMm(marqueeDraft.w, overlayW, scale, activeCropW)}<br />
+					h {formatPxMm(marqueeDraft.h, overlayW, scale, activeCropW)}
 				{/if}
 			</p>
 		{/if}

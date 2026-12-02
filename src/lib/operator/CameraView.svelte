@@ -3,7 +3,12 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { onMount } from "svelte";
-import { readCameraScale, settingsForCamera } from "$lib/camera-settings";
+import {
+	type CropRoi,
+	readCameraScale,
+	readCropRoi,
+	settingsForCamera,
+} from "$lib/camera-settings";
 import {
 	badgeStyle,
 	type CatalogMatch,
@@ -469,6 +474,7 @@ function liveDemoMarks(
 }
 
 let scale: CameraScale | null = null;
+let cropRoi: CropRoi | null = null;
 let scaleCamera = -1;
 let scaleGeneration = 0;
 let measureOn = false;
@@ -478,12 +484,16 @@ let seenView = "";
 async function loadOperatorScale(cameraIndex: number) {
 	const generation = ++scaleGeneration;
 	try {
-		const config = await invoke<{ camera?: unknown }>("load_local_config");
+		const config = await invoke<{ camera?: unknown; cropRoi?: unknown }>(
+			"load_local_config",
+		);
 		if (generation !== scaleGeneration || cameraIndex !== scaleCamera) return;
 		scale = settingsForCamera(config.camera, cameraIndex).scale;
+		cropRoi = readCropRoi(config.cropRoi);
 	} catch {
 		if (generation !== scaleGeneration || cameraIndex !== scaleCamera) return;
 		scale = null;
+		cropRoi = null;
 	}
 }
 
@@ -510,7 +520,12 @@ $: measureBox = measureFrameBox(
 	$operator.paneHeight,
 );
 $: measureRead = measureLine
-	? measureReadout(lineLength(measureLine), $operator.paneWidth, scale)
+	? measureReadout(
+			lineLength(measureLine),
+			$operator.paneWidth,
+			scale,
+			cropRoi?.w ?? 1,
+		)
 	: null;
 $: measureLabel = measureRead ? formatReadout(measureRead) : "";
 $: cameraReady =
@@ -537,7 +552,12 @@ onMount(() => {
 	const channel = new BroadcastChannel(PREVIEW_CHANNEL);
 	channel.onmessage = (event) => {
 		const data = event.data;
-		if (!data || typeof data !== "object" || !("scale" in data)) return;
+		if (!data || typeof data !== "object") return;
+		if ("cropRoi" in data) {
+			cropRoi = readCropRoi(data.cropRoi);
+			measureLine = null;
+		}
+		if (!("scale" in data)) return;
 		if (Number(data.index) !== scaleCamera) return;
 		scale = readCameraScale(data.scale);
 		measureLine = null;
