@@ -83,10 +83,23 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl CatalogStore {
-    /// Read the catalogue from the results database.
-    pub fn open() -> Self {
-        let store = Self::from_entries(read_installed_file());
+    /// Register an empty store without reading the database so startup can populate it asynchronously.
+    pub fn empty_installed() -> Self {
+        let store = Self::from_entries(Vec::new());
         *lock(&INSTALLED) = Some(store.clone());
+        store
+    }
+
+    /// Read the catalogue from the results database, populating any registered store in place.
+    pub fn open() -> Self {
+        let entries = read_installed_file();
+        let mut guard = lock(&INSTALLED);
+        if let Some(existing) = guard.as_ref() {
+            existing.replace(entries);
+            return existing.clone();
+        }
+        let store = Self::from_entries(entries);
+        *guard = Some(store.clone());
         store
     }
 
@@ -856,5 +869,24 @@ mod tests {
             matched.label
         );
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn empty_installed_updates_in_place_when_replaced() {
+        let previous = lock(&INSTALLED).clone();
+        let store = CatalogStore::empty_installed();
+        assert!(store.snapshot().is_empty());
+        let entry = CatalogEntry {
+            ic: "FAST-00001".to_string(),
+            description: "Bolt".to_string(),
+            part_type: "fastener".to_string(),
+            size: String::new(),
+            embedding: vec![1.0, 0.0],
+        };
+        store.replace(vec![entry]);
+        let current = snapshot();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].ic, "FAST-00001");
+        *lock(&INSTALLED) = previous;
     }
 }

@@ -95,16 +95,14 @@ function attachSession(
 		},
 	});
 
-	type WatchBody = InspectView & {
-		snapshot?: boolean;
-		barcode?: string;
+	type WatchBody = {
+		status?: string;
+		message?: string;
 		image?: string;
 		width?: number;
 		height?: number;
 		previewWidth?: number;
 		previewHeight?: number;
-		timestamp_ms?: number;
-		jobCardNumber?: string;
 	};
 
 	let previewImage = "";

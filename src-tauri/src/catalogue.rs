@@ -212,7 +212,7 @@ fn aligned_stamp(book: &Book, active: &str) -> (Option<String>, bool) {
 /// Mark vectors that belong to another model. Vectors already extracted with
 /// `active` stay usable, including a switch back to that model before the
 /// next extract. Returns whether matching must skip the stored vectors.
-pub(crate) fn align_embeddings_file(vision: &Path, active: &str) -> Result<bool, String> {
+fn align_embeddings_file(vision: &Path, active: &str) -> Result<bool, String> {
     let Some(mut book) = load_book(vision)? else {
         return Ok(false);
     };

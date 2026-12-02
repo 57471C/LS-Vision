@@ -35,13 +35,18 @@ pub fn run() {
             if let Ok(dir) = app.path().app_data_dir() {
                 local_config::set_app_data_dir(dir);
             }
-            // Optional. A missing file logs a warning and leaves YOLO detection alone.
-            dinov2::load_on_startup();
-            // Optional. Missing SAM files leave the sessions unloaded and YOLO/DINOv2 alone.
-            sam::load_on_startup();
-            catalogue::load_on_startup();
-            // A missing catalogue warns and leaves the match list empty.
-            app.manage(catalog::CatalogStore::open());
+            // Register an empty store immediately so commands never block on startup;
+            // heavy ONNX model and SQLite catalogue loads run off the main setup thread.
+            app.manage(catalog::CatalogStore::empty_installed());
+            tauri::async_runtime::spawn_blocking(|| {
+                // Optional. A missing file logs a warning and leaves YOLO detection alone.
+                dinov2::load_on_startup();
+                // Optional. Missing SAM files leave the sessions unloaded and YOLO/DINOv2 alone.
+                sam::load_on_startup();
+                catalogue::load_on_startup();
+                // A missing catalogue warns and leaves the match list empty.
+                let _ = catalog::CatalogStore::open();
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
