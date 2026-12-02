@@ -64,7 +64,7 @@ function readSamOutline(value: unknown): [number, number][] {
 
 function slotNumber(value: unknown): number | null {
 	if (typeof value !== "number" || !Number.isInteger(value)) return null;
-	if (value < 1 || value > 4) return null;
+	if (value < 1 || value > 6) return null;
 	return value;
 }
 

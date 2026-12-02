@@ -1,6 +1,7 @@
 <script lang="ts">
 // biome-ignore-all lint/correctness/noUnusedVariables: Biome 2.4 does not treat Svelte template references as uses
 
+import { DETECT_SLOT_NUMBERS } from "$lib/detect-rois";
 import { useOperator } from "$lib/stores/operator";
 
 const {
@@ -111,10 +112,9 @@ function cameraChanged(event: Event) {
 				on:change={detectSlotChanged}
 			>
 				<option value=""></option>
-				<option value="1">1</option>
-				<option value="2">2</option>
-				<option value="3">3</option>
-				<option value="4">4</option>
+				{#each DETECT_SLOT_NUMBERS as slot (slot)}
+					<option value={String(slot)}>{slot}</option>
+				{/each}
 			</select>
 		</label>
 		<button

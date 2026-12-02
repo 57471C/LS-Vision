@@ -118,7 +118,7 @@ fn clip_text(raw: &str, limit: usize) -> String {
 /// callers, and a single full-frame inspection, keep a valid row.
 fn result_slot(slot: Option<i64>) -> i64 {
     match slot {
-        Some(value) if (1..=4).contains(&value) => value,
+        Some(value) if (1..=6).contains(&value) => value,
         _ => 1,
     }
 }
@@ -1027,6 +1027,32 @@ mod tests {
 
     #[test]
     fn a_chosen_slot_is_stored_and_posted() {
+        let body_six = inspection_body(
+            "17834402",
+            "2026-10-19T14:05:03+11:00",
+            false,
+            "6PBBK001",
+            "Kit",
+            "images/result.jpg",
+            "",
+            &json!({ "parts": [] }),
+            6,
+        );
+        assert_eq!(body_six["slot"], 6);
+        assert_eq!(
+            inspection_body(
+                "17834402",
+                "2026-10-19T14:05:03+11:00",
+                true,
+                "6PBBK001",
+                "Kit",
+                "",
+                "",
+                &json!({}),
+                7,
+            )["slot"],
+            1
+        );
         let body = inspection_body(
             "17834402",
             "2026-10-19T14:05:03+11:00",

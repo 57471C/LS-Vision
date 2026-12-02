@@ -1,4 +1,4 @@
-// Up to four part-detection regions. Each value is a fraction of the frame.
+// Up to six part-detection regions. Each value is a fraction of the frame.
 // Barcode ROI is a separate single region and is not stored here.
 
 export type DetectRoi = {
@@ -10,13 +10,16 @@ export type DetectRoi = {
 	enabled: boolean;
 };
 
-export const DETECT_SLOT_COUNT = 4;
+export const DETECT_SLOT_COUNT = 6;
+export const DETECT_SLOT_NUMBERS = [1, 2, 3, 4, 5, 6] as const;
 
 export const SLOT_COLORS = [
 	{ stroke: "#fbbf24", bright: "#fde68a", fill: "rgba(251,191,36,0.22)" },
 	{ stroke: "#22d3ee", bright: "#a5f3fc", fill: "rgba(34,211,238,0.22)" },
 	{ stroke: "#a3e635", bright: "#d9f99d", fill: "rgba(163,230,53,0.22)" },
 	{ stroke: "#e879f9", bright: "#f5d0fe", fill: "rgba(232,121,249,0.22)" },
+	{ stroke: "#fb923c", bright: "#fed7aa", fill: "rgba(251,146,60,0.22)" },
+	{ stroke: "#818cf8", bright: "#c7d2fe", fill: "rgba(129,140,248,0.22)" },
 ] as const;
 
 export function slotColor(slot: number): (typeof SLOT_COLORS)[number] {
@@ -26,7 +29,7 @@ export function slotColor(slot: number): (typeof SLOT_COLORS)[number] {
 }
 
 export function emptyDetectRois(): (DetectRoi | null)[] {
-	return [null, null, null, null];
+	return Array.from({ length: DETECT_SLOT_COUNT }, () => null);
 }
 
 export function parseDetectRoi(value: unknown): DetectRoi | null {
@@ -70,7 +73,7 @@ export function detectSlotNumber(value: unknown): number | null {
 }
 
 // Drop the cleared slot and pack every remaining region to the front.
-// The list stays four long. Saving a rectangle does not use this.
+// The list stays six long. Saving a rectangle does not use this.
 export function compactClearedSlot(
 	slots: readonly (DetectRoi | null)[],
 	clearedSlot: number,
@@ -104,6 +107,20 @@ export function withAllSlotsDisabled(
 	slots: readonly (DetectRoi | null)[],
 ): (DetectRoi | null)[] {
 	return slots.map((roi) => (roi ? { ...roi, enabled: false } : roi));
+}
+
+// Disabled (red) ROIs stay hidden on the Operator camera view unless admin is active.
+export function visibleDetectSlots(
+	slots: readonly (DetectRoi | null)[],
+	includeDisabled = false,
+): { slot: number; roi: DetectRoi }[] {
+	const visible: { slot: number; roi: DetectRoi }[] = [];
+	slots.forEach((roi, index) => {
+		if (roi && (includeDisabled || roi.enabled)) {
+			visible.push({ slot: index + 1, roi });
+		}
+	});
+	return visible;
 }
 
 // Remaining panels keep their order and take slots 1, 2, 3, ...

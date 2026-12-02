@@ -20,7 +20,13 @@ import {
 import DetectingOverlay from "$lib/DetectingOverlay.svelte";
 // biome-ignore lint/correctness/noUnusedImports: the template uses this component
 import DimensionMarks from "$lib/DimensionMarks.svelte";
-import { type DetectRoi, overlayDetections, slotColor } from "$lib/detect-rois";
+import {
+	DETECT_SLOT_NUMBERS,
+	type DetectRoi,
+	overlayDetections,
+	slotColor,
+	visibleDetectSlots,
+} from "$lib/detect-rois";
 // biome-ignore lint/correctness/noUnusedImports: the template uses this component
 import MeasureOverlay from "$lib/MeasureOverlay.svelte";
 import {
@@ -561,18 +567,6 @@ function slotSquareClass(roi: DetectRoi | null): string {
 	return "border-red-500 bg-red-600 text-white";
 }
 
-function paintedSlots(
-	slots: readonly (DetectRoi | null)[],
-): { slot: number; roi: DetectRoi }[] {
-	const found: { slot: number; roi: DetectRoi }[] = [];
-	slots.forEach((roi, index) => {
-		if (roi) found.push({ slot: index + 1, roi });
-	});
-	// Every saved slot is off, so the outlines stay hidden.
-	if (found.length > 0 && found.every((item) => !item.roi.enabled)) return [];
-	return found;
-}
-
 $: bannerParts = $operator.bom?.parts ?? [];
 $: overlayBoxes = overlayDetections(
 	$operator.detections,
@@ -754,7 +748,7 @@ $: if (hoverStatus && hoverStatus !== loggedHover) {
 			{/if}
 			{#if !$operator.admin && $operator.detectRois.some((roi) => roi)}
 				<div class="flex items-center gap-1" role="group" aria-label="Detect slots">
-					{#each [1, 2, 3, 4] as slot (slot)}
+					{#each DETECT_SLOT_NUMBERS as slot (slot)}
 						{@const box = $operator.detectRois[slot - 1]}
 						{#if box}
 							<button
@@ -828,7 +822,7 @@ $: if (hoverStatus && hoverStatus !== loggedHover) {
 					/>
 				{/if}
 				{#if ($operator.snapshot || $cameraFeedOn) && $operator.paneWidth > 0 && $operator.paneHeight > 0}
-					{@const slots = paintedSlots($operator.detectRois)}
+					{@const slots = visibleDetectSlots($operator.detectRois, $operator.admin)}
 					{#if slots.length > 0}
 						<svg
 							class="pointer-events-none absolute inset-0 z-10 h-full w-full"
