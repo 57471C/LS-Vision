@@ -2,7 +2,7 @@
 
 Desktop application for verifying fastener kits on the bench using computer vision.
 
-Built with Tauri 2, SvelteKit, TypeScript, and Rust. Version 0.7.1. Inference is ONNX Runtime in the Rust process. The camera, barcode decode, and BoM lookup run there too.
+Built with Tauri 2, SvelteKit, TypeScript, and Rust. Version 0.7.2. Inference is ONNX Runtime in the Rust process. The camera, barcode decode, and BoM lookup run there too.
 
 ## What it does
 
@@ -35,9 +35,13 @@ In Settings > Training, use Update model or **From Marker** to place an `.onnx` 
 
 ## Project status
 
-Version 0.7.1 runs inference, the camera, barcode decode, and BoM lookup in the Tauri process. A `.pt` model shows a warning instead of detecting.
+Version 0.7.2 runs inference, the camera, barcode decode, and BoM lookup in the Tauri process. A `.pt` model shows a warning instead of detecting.
 
 Recent additions:
+
+- Moved heavy startup DINOv2, SAM, and SQLite catalogue loading off the main Tauri setup thread into `spawn_blocking` so the application window opens without blocking.
+- Expanded Operator kit ROIs to 6 slots (`1`–`6` toggles and `` ` `` clear), hid disabled (red) ROIs in the Operator camera view (showing all saved ROIs in admin mode), removed single-ROI view zooming, auto-captured a snapshot when clicking **Set ROI** on a live feed, and isolated Preview Detect from Operator kit ROIs (`ignoreDetectRois: true`).
+- Added full-frame crop ROI (**Set cROI** / **Clear cROI**) in **Settings > Camera > Preview** (`cropRoi`), cropping frames after `rotate180` across live preview, snapshots, detection, barcode decode, and metrology while keeping camera scale (`mmPerPx`) accurate.
 
 - Added **From Marker** model listing and download in **Settings > Training** (fetches `{base}/models.json?key={key}`, downloads chosen models via the Download button into the app data models folder, activates the downloaded model, and preserves the active model on failure).
 - Synced SAM on both Preview Detect and Operator BoM detection with **Settings > Capture > Use SAM outline for metrology** (`useSam`), moved preview overlay layer shortcuts from `1`/`2`/`3` to `8`/`9`/`0` (`8` YOLO, `9` Metrology, `0` SAM), warned instead of blocking when preview crop additions exceed 24 per IC, bundled the optional SAM 2.1 Base+ models in the installer, and removed unused legacy DINOv2 JSON commands.

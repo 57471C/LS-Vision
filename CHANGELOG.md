@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.2
+
+- Added full-frame crop ROI (**Set cROI** / **Clear cROI**) in **Settings > Camera > Preview**, persisted as `cropRoi` in `app_config` and applied after `rotate180` at the camera capture boundary so live preview, snapshots, Preview Detect, Operator detect, barcode decode, and metrology see only inside the cROI while keeping calibrated `mmPerPx` (`cropW`) measurements consistent.
+- Removed automatic Operator camera view zooming for a single saved kit ROI so the full frame (or active `cROI`) stays visible while ROI overlays, slot toggles, and detection cropping remain unchanged.
+- Raised Operator kit ROIs from 4 to 6 slots (toolbar/Settings slot selectors, slot indicator squares, keyboard toggles `1`–`6` and `` ` `` clear, and stored result slot range `1`–`6`), hid disabled (red) ROIs on the Operator view while keeping all saved ROIs visible in admin mode, isolated Preview Detect from Operator kit ROIs (`ignoreDetectRois: true`), and auto-captured a snapshot on admin **Set ROI** from a live feed without the hold-snapshot warning.
+- Moved heavy startup ONNX model and SQLite catalogue loading (`dinov2`, `sam`, `catalogue`, `CatalogStore::open`) off the main Tauri `.setup` thread into `spawn_blocking` (registering `CatalogStore::empty_installed()` synchronously so commands remain non-blocking), alongside a light code-health cleanup on `catalogue.rs` and `session.ts`.
+
 ## 0.7.1
 
 - Added **From Marker** model listing and download in **Settings > Training** (`marker.rs`, `MarkerModelsModal.svelte`) with remembered Base URL (default `http://marker:8080`) and Key, listing available models (`name`, `size`, `mtime`), streaming button-only downloads into the app data models folder (`app_models_dir`), validating `.onnx` headers, refreshing the Model dropdown, activating the downloaded model, and reporting failures with the requested URL without altering the current model.
