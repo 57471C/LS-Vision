@@ -20,7 +20,10 @@ import {
 } from "$lib/camera-settings";
 import {
 	compactClearedSlot,
+	DETECT_SLOT_COUNT,
+	DETECT_SLOT_NUMBERS,
 	type DetectRoi,
+	emptyDetectRois,
 	parseDetectRoi,
 	parseDetectRois,
 	withSlotEnabled,
@@ -111,7 +114,7 @@ let metrologyNotice = "";
 let savingMetrology = false;
 let roi: DetectRoi | null = null;
 let roiSlot = "";
-let roiSlots: (DetectRoi | null)[] = [null, null, null, null];
+let roiSlots: (DetectRoi | null)[] = emptyDetectRois();
 let roiX: number | null = null;
 let roiY: number | null = null;
 let roiW: number | null = null;
@@ -426,7 +429,7 @@ function asRoi(value: unknown): DetectRoi | null {
 
 function showRoiSlot() {
 	const index = Number(roiSlot);
-	if (!Number.isInteger(index) || index < 1 || index > 4) {
+	if (!Number.isInteger(index) || index < 1 || index > DETECT_SLOT_COUNT) {
 		fillRoi(null);
 		return;
 	}
@@ -2077,7 +2080,7 @@ function enqueueRoi(task: () => Promise<void>): Promise<void> {
 
 async function postRoi(next: DetectRoi | null) {
 	const index = Number(roiSlot);
-	if (!Number.isInteger(index) || index < 1 || index > 4) {
+	if (!Number.isInteger(index) || index < 1 || index > DETECT_SLOT_COUNT) {
 		roiNotice = "Choose a slot.";
 		return;
 	}
@@ -4063,7 +4066,7 @@ onDestroy(() => {
 									Part detection
 								</legend>
 								<div class="flex items-center gap-1" role="group" aria-label="Detect slots">
-									{#each [1, 2, 3, 4] as slot (slot)}
+									{#each DETECT_SLOT_NUMBERS as slot (slot)}
 										{@const box = roiSlots[slot - 1]}
 										{#if box}
 											<button
@@ -4096,10 +4099,9 @@ onDestroy(() => {
 										on:change={onRoiSlotChange}
 									>
 										<option value=""></option>
-										<option value="1">1</option>
-										<option value="2">2</option>
-										<option value="3">3</option>
-										<option value="4">4</option>
+										{#each DETECT_SLOT_NUMBERS as slot (slot)}
+											<option value={String(slot)}>{slot}</option>
+										{/each}
 									</select>
 								</label>
 								<p class="text-sm text-neutral-400">
@@ -4110,7 +4112,7 @@ onDestroy(() => {
 									{:else}
 										Slot {roiSlot} is unset.
 									{/if}
-									Hold a snapshot on the operator page and use Set ROI to draw it.
+									Use Set ROI on the operator page to draw it.
 								</p>
 								<div class="grid grid-cols-2 gap-3 sm:grid-cols-4 xl:grid-cols-2">
 									<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">

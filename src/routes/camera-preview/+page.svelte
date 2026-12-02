@@ -2179,6 +2179,7 @@ async function runDetect() {
 				confidence: detectConfidence,
 				dinoFeedback: true,
 				samOutlines: wantSam,
+				ignoreDetectRois: true,
 			});
 			if (
 				closed ||
@@ -2214,6 +2215,7 @@ async function runDetect() {
 				confidence: detectConfidence,
 				dinoFeedback: true,
 				samOutlines: wantSam,
+				ignoreDetectRois: true,
 			});
 			if (
 				closed ||

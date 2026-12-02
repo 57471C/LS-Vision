@@ -218,7 +218,7 @@ fn default_config() -> Value {
             "samContourEpsilon": 0.004
         },
         "detectRoi": null,
-        "detectRois": [null, null, null, null],
+        "detectRois": [null, null, null, null, null, null],
         "barcodeRoi": null,
         "model": "",
         "confidence": 0.45,

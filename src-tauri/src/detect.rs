@@ -347,7 +347,9 @@ fn slot_is_enabled(raw: &Value) -> bool {
     raw.get("enabled").and_then(Value::as_bool).unwrap_or(true)
 }
 
-/// Saved part-detection regions, slot 1 through 4.
+const MAX_DETECT_SLOTS: usize = 6;
+
+/// Saved part-detection regions, slot 1 through 6.
 ///
 /// `detectRois` is the list when that key is an array, and a null entry is
 /// skipped. A box with `enabled: false` is skipped too. A file that only has
@@ -355,7 +357,7 @@ fn slot_is_enabled(raw: &Value) -> bool {
 fn slots_from_document(document: &Value) -> Vec<(i32, Roi)> {
     if let Some(list) = document.get("detectRois").and_then(Value::as_array) {
         let mut slots = Vec::new();
-        for (index, item) in list.iter().take(4).enumerate() {
+        for (index, item) in list.iter().take(MAX_DETECT_SLOTS).enumerate() {
             if let Some(roi) = clean_detect_roi(item) {
                 if slot_is_enabled(item) {
                     slots.push((index as i32 + 1, roi));
@@ -378,7 +380,7 @@ fn any_saved_detect_roi(document: &Value) -> bool {
     if let Some(list) = document.get("detectRois").and_then(Value::as_array) {
         return list
             .iter()
-            .take(4)
+            .take(MAX_DETECT_SLOTS)
             .any(|item| clean_detect_roi(item).is_some());
     }
     document
@@ -404,6 +406,14 @@ fn detect_plan(document: &Value) -> DetectPlan {
     } else {
         DetectPlan::FullFrame
     }
+}
+
+/// Preview Detect ignores Operator kit ROIs and always runs on the full frame (or cROI frame).
+fn resolve_detect_plan(document: Option<&Value>, ignore_detect_rois: bool) -> DetectPlan {
+    if ignore_detect_rois {
+        return DetectPlan::FullFrame;
+    }
+    document.map(detect_plan).unwrap_or(DetectPlan::FullFrame)
 }
 
 fn roi_slice(width: usize, height: usize, roi: &Roi) -> (usize, usize, usize, usize) {
@@ -2042,6 +2052,7 @@ fn detect_pixels(
     confidence_override: Option<f32>,
     dino_feedback: bool,
     sam_outlines: bool,
+    ignore_detect_rois: bool,
 ) -> Result<Value, String> {
     let root = match local_config::project_root() {
         Ok(root) => root,
@@ -2064,10 +2075,7 @@ fn detect_pixels(
         .as_ref()
         .map(match_threshold)
         .unwrap_or(DEFAULT_MATCH_THRESHOLD);
-    let plan = document
-        .as_ref()
-        .map(detect_plan)
-        .unwrap_or(DetectPlan::FullFrame);
+    let plan = resolve_detect_plan(document.as_ref(), ignore_detect_rois);
     let include_candidates = document.as_ref().is_some_and(catalog_debug);
     let bom_ics = crate::catalog::bom_ic_set(active_bom_ics);
     let metrology_settings = crate::metrology::settings_from(document.as_ref());
@@ -2403,6 +2411,7 @@ fn detect_raw(
     confidence_override: Option<f32>,
     dino_feedback: bool,
     sam_outlines: bool,
+    ignore_detect_rois: bool,
 ) -> Result<Value, String> {
     let Some(frame) = frame else {
         return Ok(failure("No frame"));
@@ -2421,6 +2430,7 @@ fn detect_raw(
         confidence_override,
         dino_feedback,
         sam_outlines,
+        ignore_detect_rois,
     )
 }
 
@@ -2432,6 +2442,7 @@ fn detect_encoded(
     confidence_override: Option<f32>,
     dino_feedback: bool,
     sam_outlines: bool,
+    ignore_detect_rois: bool,
 ) -> Result<Value, String> {
     let bytes = match payload_bytes(text) {
         Ok(bytes) => bytes,
@@ -2451,6 +2462,7 @@ fn detect_encoded(
         confidence_override,
         dino_feedback,
         sam_outlines,
+        ignore_detect_rois,
     )
 }
 
@@ -2464,6 +2476,7 @@ pub async fn detect_image(
     confidence: Option<f64>,
     dino_feedback: Option<bool>,
     sam_outlines: Option<bool>,
+    ignore_detect_rois: Option<bool>,
 ) -> Result<Value, String> {
     // Test mode passes the chosen file. A live detect leaves this empty and
     // uses the raw frame stored by capture_snapshot. Saving references stores
@@ -2474,11 +2487,14 @@ pub async fn detect_image(
     // `dinoFeedback` asks for the top catalogue ICs on an RF-DETR preview.
     // `samOutlines` asks for SAM 2.1 box-prompted mask outlines on Preview Detect,
     // gated by the Settings > Capture `metrology.useSam` checkbox.
+    // `ignoreDetectRois` lets Preview Detect run on the whole frame (or active cROI)
+    // without slicing into Operator kit ROIs.
     // The operator barcode call omits both, so that payload stays the same.
     let capture_references = capture_references.unwrap_or(false);
     let hold_references = hold_references.unwrap_or(false);
     let dino_feedback = dino_feedback.unwrap_or(false);
     let sam_outlines = sam_outlines.unwrap_or(false);
+    let ignore_detect_rois = ignore_detect_rois.unwrap_or(false);
     let confidence = confidence.and_then(|value| {
         if value.is_finite() {
             Some(value as f32)
@@ -2496,6 +2512,7 @@ pub async fn detect_image(
                 confidence,
                 dino_feedback,
                 sam_outlines,
+                ignore_detect_rois,
             )
         })
         .await
@@ -2514,6 +2531,7 @@ pub async fn detect_image(
             confidence,
             dino_feedback,
             sam_outlines,
+            ignore_detect_rois,
         )
     })
     .await
@@ -3324,6 +3342,47 @@ mod tests {
         assert!(matches!(
             detect_plan(&json!({ "detectRois": [null, null, null, null] })),
             DetectPlan::FullFrame
+        ));
+        let six_slots = json!({
+            "detectRois": [
+                { "x": 0.0, "y": 0.0, "w": 0.1, "h": 0.1, "enabled": true },
+                { "x": 0.1, "y": 0.0, "w": 0.1, "h": 0.1, "enabled": false },
+                null,
+                null,
+                { "x": 0.4, "y": 0.0, "w": 0.1, "h": 0.1, "enabled": true },
+                { "x": 0.5, "y": 0.0, "w": 0.1, "h": 0.1, "enabled": true },
+                { "x": 0.6, "y": 0.0, "w": 0.1, "h": 0.1, "enabled": true }
+            ]
+        });
+        assert_eq!(
+            slots_from_document(&six_slots)
+                .iter()
+                .map(|(slot, _)| *slot)
+                .collect::<Vec<_>>(),
+            vec![1, 5, 6]
+        );
+        let sixth_disabled = json!({
+            "detectRois": [
+                null,
+                null,
+                null,
+                null,
+                null,
+                { "x": 0.5, "y": 0.0, "w": 0.1, "h": 0.1, "enabled": false }
+            ]
+        });
+        assert!(matches!(detect_plan(&sixth_disabled), DetectPlan::Idle));
+        assert!(matches!(
+            resolve_detect_plan(Some(&six_slots), true),
+            DetectPlan::FullFrame
+        ));
+        assert!(matches!(
+            resolve_detect_plan(Some(&sixth_disabled), true),
+            DetectPlan::FullFrame
+        ));
+        assert!(matches!(
+            resolve_detect_plan(Some(&six_slots), false),
+            DetectPlan::Slots(_)
         ));
     }
 

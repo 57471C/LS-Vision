@@ -16,6 +16,7 @@ import {
 } from "$lib/catalog-match";
 import {
 	compactClearedSlot,
+	DETECT_SLOT_COUNT,
 	detectSlotNumber,
 	panelsForSlots,
 	parseDetectRoi,
@@ -131,6 +132,8 @@ function attachSession(
 	let feedBusyTimer: ReturnType<typeof setTimeout> | null = null;
 	let detectGeneration = 0;
 	let roiDrag: { x: number; y: number } | null = null;
+	let capturingRoiStill = false;
+	let roiCaptureGen = 0;
 	let frameObserver: ResizeObserver | null = null;
 	let imagePick: ((file: File | null) => void) | null = null;
 	let streamMs = DEFAULT_SCAN_SECONDS * 1000;
@@ -461,6 +464,7 @@ function attachSession(
 	}
 
 	function resumeLiveFeed() {
+		roiCaptureGen += 1;
 		cancelRoiDraw();
 		cancelBarcodeDraw();
 		detectGeneration += 1;
@@ -475,6 +479,7 @@ function attachSession(
 	}
 
 	function holdStill(image: string, kitCode: string) {
+		roiCaptureGen += 1;
 		cancelRoiDraw();
 		cancelBarcodeDraw();
 		detectGeneration += 1;
@@ -1706,7 +1711,8 @@ function attachSession(
 	}
 
 	function applyDetectRois(slots: (DetectRoi | null)[]) {
-		const next = slots.length === 4 ? slots : parseDetectRois(slots, null);
+		const next =
+			slots.length === DETECT_SLOT_COUNT ? slots : parseDetectRois(slots, null);
 		op.detectRois = next;
 		op.detectRoi = next[0];
 	}
@@ -1962,6 +1968,63 @@ function attachSession(
 		op.detectSlot = detectSlotNumber(next) ?? 0;
 	}
 
+	async function captureStillAndBeginRoi() {
+		capturingRoiStill = true;
+		const gen = ++roiCaptureGen;
+		op.roiMessage = "";
+		const cameraIndex = Number(op.cameraIndex);
+		let previewResult: PromiseSettledResult<WatchBody>;
+		let stillResult: PromiseSettledResult<WatchBody>;
+		try {
+			[previewResult, stillResult] = await Promise.allSettled([
+				invoke<WatchBody>("capture_preview", { index: cameraIndex }),
+				readFrame(cameraIndex),
+			]);
+		} finally {
+			capturingRoiStill = false;
+		}
+		if (!pageAlive || !op.admin || gen !== roiCaptureGen || op.snapshot)
+			return;
+		if (detectSlotNumber(op.detectSlot) === null) return;
+		if (
+			previewResult.status === "fulfilled" &&
+			previewResult.value.status !== "fail" &&
+			previewResult.value.image
+		) {
+			previewImage = previewResult.value.image;
+			if (
+				typeof previewResult.value.previewWidth === "number" &&
+				previewResult.value.previewWidth > 0
+			) {
+				previewWidth = previewResult.value.previewWidth;
+			}
+			if (
+				typeof previewResult.value.previewHeight === "number" &&
+				previewResult.value.previewHeight > 0
+			) {
+				previewHeight = previewResult.value.previewHeight;
+			}
+		} else if (!previewImage) {
+			op.roiMessage =
+				previewResult.status === "fulfilled"
+					? previewResult.value.message || "Could not capture a snapshot."
+					: invokeError(previewResult.reason, "Could not capture a snapshot.");
+			return;
+		}
+		if (stillResult.status === "fulfilled") {
+			noteRawSize(stillResult.value);
+		}
+		holdPreviewStill(op.bom?.kitCode || "Snapshot");
+		if (previewWidth > 0 && previewHeight > 0) {
+			op.paneWidth = previewWidth;
+			op.paneHeight = previewHeight;
+		}
+		op.roiMessage = "";
+		op.drawing = true;
+		op.draftMark = null;
+		roiDrag = null;
+	}
+
 	function beginSetRoi() {
 		if (!op.admin) return;
 		if (op.barcodeDrawing) cancelBarcodeDraw();
@@ -1971,11 +2034,16 @@ function attachSession(
 			return;
 		}
 		if (detectSlotNumber(op.detectSlot) === null) {
-			op.roiMessage = "Choose a slot from 1 to 4.";
+			op.roiMessage = "Choose a slot from 1 to 6.";
 			return;
 		}
 		if (!op.snapshot) {
-			op.roiMessage = "Hold a snapshot, then draw the region.";
+			if (!op.feedOn) {
+				op.roiMessage = "Start the camera feed to take a snapshot.";
+				return;
+			}
+			if (capturingRoiStill) return;
+			void captureStillAndBeginRoi();
 			return;
 		}
 		op.roiMessage = "";
@@ -2080,7 +2148,7 @@ function attachSession(
 		if (!op.admin) return;
 		const slot = detectSlotNumber(op.detectSlot);
 		if (slot === null) {
-			op.roiMessage = "Choose a slot from 1 to 4.";
+			op.roiMessage = "Choose a slot from 1 to 6.";
 			op.draftMark = null;
 			return;
 		}
@@ -2373,7 +2441,7 @@ function attachSession(
 			disableAllDetectSlots();
 			return;
 		}
-		if (event.key < "1" || event.key > "4") return;
+		if (event.key < "1" || event.key > "6") return;
 		const slot = Number(event.key);
 		if (!op.detectRois[slot - 1]) return;
 		event.preventDefault();
@@ -2406,6 +2474,7 @@ function attachSession(
 
 	function stop() {
 		pageAlive = false;
+		roiCaptureGen += 1;
 		if (feedBusyTimer !== null) {
 			clearTimeout(feedBusyTimer);
 			feedBusyTimer = null;
