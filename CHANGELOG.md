@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.1
+
+- Added **From Marker** model listing and download in **Settings > Training** (`marker.rs`, `MarkerModelsModal.svelte`) with remembered Base URL (default `http://marker:8080`) and Key, listing available models (`name`, `size`, `mtime`), streaming button-only downloads into the app data models folder (`app_models_dir`), validating `.onnx` headers, refreshing the Model dropdown, activating the downloaded model, and reporting failures with the requested URL without altering the current model.
+- Synced SAM execution for both Preview Detect and Operator BoM detection with the **Settings > Capture > Use SAM outline for metrology** (`metrology.useSam`) checkbox, broadcasting checkbox saves live to open preview windows over `PREVIEW_CHANNEL`, starting preview SAM on when ticked (with an in-session toggle) and keeping it off/disabled when unticked, and moved preview overlay layer toggles/shortcuts from `1`/`2`/`3` to `8` (YOLO), `9` (Metrology), and `0` (SAM) so they do not clash with operator ROI slot keys (`1`–`4` and `` ` ``).
+- Warn instead of blocking when appending preview crops (`save_catalogue_crop`) past the recommended 24-crop per-IC limit, showing non-blocking warnings in the preview detections panel while saving and updating the matcher.
+- Bundled optional SAM 2.1 Base+ encoder and decoder ONNX models (`models/sam2.1_hiera_base_plus.encoder.onnx` and `models/sam2.1_hiera_base_plus.decoder.onnx`) in the NSIS installer resources when present at build time, and removed unused legacy DINOv2 JSON Tauri commands.
+
 ## 0.7.0
 
 - Added optional SAM 2.1 Base+ encoder and decoder session loading on startup (`sam2.1_hiera_base_plus.encoder.onnx` and `sam2.1_hiera_base_plus.decoder.onnx` in the models directory), keeping layer 3 disabled when either file is absent.

@@ -2,7 +2,7 @@
 
 Desktop application for verifying fastener kits on the bench using computer vision.
 
-Built with Tauri 2, SvelteKit, TypeScript, and Rust. Version 0.7.0. Inference is ONNX Runtime in the Rust process. The camera, barcode decode, and BoM lookup run there too.
+Built with Tauri 2, SvelteKit, TypeScript, and Rust. Version 0.7.1. Inference is ONNX Runtime in the Rust process. The camera, barcode decode, and BoM lookup run there too.
 
 ## What it does
 
@@ -31,15 +31,17 @@ npm install
 npm run tauri dev
 ```
 
-In Settings > Training, use Update model to copy an `.onnx` file into the app data models folder. Dev and the installed app share that folder. YOLO weight files are not stored in git and are not bundled. The installer bundles `models/dinov2_vits14_reg.onnx` and `models/dinov2_vitb14_reg.onnx` into `models/` next to the exe, and the OpenVINO DLLs, `opencv_world`, and Pylon runtime DLLs (`pylon/*.dll`) into the same directory as the exe, when those files are present at build time. The non-register `dinov2_vits14.onnx` is not bundled. Settings > Training chooses `dinoModel` (`s_reg` or `b_reg`, default `s_reg`). Both stay gitignored. Training and export happen offline. The app loads `.onnx` files only. See [docs/Training-and-Models.md](docs/Training-and-Models.md).
+In Settings > Training, use Update model or **From Marker** to place an `.onnx` file into the app data models folder. Dev and the installed app share that folder. YOLO weight files are not stored in git and are not bundled. The installer bundles `models/dinov2_vits14_reg.onnx`, `models/dinov2_vitb14_reg.onnx`, and the optional SAM 2.1 Base+ models (`models/sam2.1_hiera_base_plus.encoder.onnx` and `models/sam2.1_hiera_base_plus.decoder.onnx`) into `models/` next to the exe, and the OpenVINO DLLs, `opencv_world`, and Pylon runtime DLLs (`pylon/*.dll`) into the same directory as the exe, when those files are present at build time. The non-register `dinov2_vits14.onnx` is not bundled. Settings > Training chooses `dinoModel` (`s_reg` or `b_reg`, default `s_reg`). Both stay gitignored. Training and export happen offline. The app loads `.onnx` files only. See [docs/Training-and-Models.md](docs/Training-and-Models.md).
 
 ## Project status
 
-Version 0.7.0 runs inference, the camera, barcode decode, and BoM lookup in the Tauri process. A `.pt` model shows a warning instead of detecting.
+Version 0.7.1 runs inference, the camera, barcode decode, and BoM lookup in the Tauri process. A `.pt` model shows a warning instead of detecting.
 
 Recent additions:
 
-- Added optional SAM 2.1 Base+ sessions (`src-tauri/src/sam.rs`) for preview layer-3 cyan contours and contour-based metrology (**Use SAM outline for metrology**, mask threshold, contour simplification) with YOLO-box fallback, contour-contained calipers/labels, rule-aware SAM bolt shank/under-head measurement, non-blocking catalogue rule warnings on load/import, a preview still image loader and draggable detections panel, and constant thin (`1.25 px`) overlay strokes across zoom levels.
+- Added **From Marker** model listing and download in **Settings > Training** (fetches `{base}/models.json?key={key}`, downloads chosen models via the Download button into the app data models folder, activates the downloaded model, and preserves the active model on failure).
+- Synced SAM on both Preview Detect and Operator BoM detection with **Settings > Capture > Use SAM outline for metrology** (`useSam`), moved preview overlay layer shortcuts from `1`/`2`/`3` to `8`/`9`/`0` (`8` YOLO, `9` Metrology, `0` SAM), warned instead of blocking when preview crop additions exceed 24 per IC, bundled the optional SAM 2.1 Base+ models in the installer, and removed unused legacy DINOv2 JSON commands.
+- Added optional SAM 2.1 Base+ sessions (`src-tauri/src/sam.rs`) for preview layer-0 cyan contours and contour-based metrology (**Use SAM outline for metrology**, mask threshold, contour simplification) with YOLO-box fallback, contour-contained calipers/labels, rule-aware SAM bolt shank/under-head measurement, non-blocking catalogue rule warnings on load/import, a preview still image loader and draggable detections panel, and constant thin (`1.25 px`) overlay strokes across zoom levels.
 - Added per-camera **Rotate 180°** (rotating preview, barcode, detect, and snapshot frames across Preview and Operator views), a preview **Save** button for exposure and gain with open/Settings sync, a preview **Conf** cut-off (`0.15`–`0.95`), UVC-only 150 px focus controls, a **References** button in the preview header, top-5 DINOv2 guesses in the Save catalogue crop dialog, scoped per-row **Append** status (replacing the legacy Save as reference button), and admin password confirmation when deleting a whole IC in View references.
 - Added an admin-only **Live Demo mode** to the operator view (preview-resolution live detection with ~1 s stillness-triggered DINOv2 matching on settled boxes, `Live` / `Live demo` indicators, and no BoM tally, barcode lookup, or results saving).
 - Settings > Camera > Preview now auto-hides the bottom control bar and includes a `Full res` / `Preview` toggle for full sensor resolution while setting camera scale.

@@ -6,7 +6,7 @@
 2. Draw the boxes in [LS-Marker](https://github.com/57471C/LS-Marker). Class names are part IC codes.
 3. Train the YOLO or COCO model in LS-Marker. Continue from an existing `best.pt` when adding classes.
 4. Export to ONNX (`best.onnx`). Training and export happen offline. The app loads the `.onnx` file.
-5. In Settings > Training, use Update model to copy that `.onnx` file into the app data models folder, then select the model and the Inference EP. A `.pt` selection warns and does not detect.
+5. In Settings > Training, use Update model or **From Marker** to place that `.onnx` file into the app data models folder, then select the model and the Inference EP. A `.pt` selection warns and does not detect.
 
 ## DINOv2 model
 
@@ -27,4 +27,4 @@ When enabled, manually enter a kit IC and pick a local image. Useful for demos a
 
 ## SAM 2.1 (optional)
 
-On startup, Rust checks the same `models/` folder used by YOLO and DINOv2 for `sam2.1_hiera_base_plus.encoder.onnx` and `sam2.1_hiera_base_plus.decoder.onnx`. When both files are present, optional SAM 2.1 encoder and decoder sessions load for preview layer-3 contour outlines and SAM-contour metrology in **Settings > Capture > Metrology**. When either file is absent, the app starts and detects normally with SAM controls disabled.
+On startup, Rust checks the same `models/` folder used by YOLO and DINOv2 for `sam2.1_hiera_base_plus.encoder.onnx` and `sam2.1_hiera_base_plus.decoder.onnx` (bundled in the NSIS installer when present at build time). When both files are present, optional SAM 2.1 encoder and decoder sessions load for preview layer-0 contour outlines and SAM-contour metrology in **Settings > Capture > Metrology**. **Use SAM outline for metrology** controls whether SAM runs on both Preview Detect and Operator BoM detection; preview layer `0` starts on when the checkbox is ticked (and can be toggled for that session) and stays off and disabled when unticked. When either SAM model file is absent, the app starts and detects normally with SAM controls disabled.
