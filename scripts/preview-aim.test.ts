@@ -139,52 +139,61 @@ check(
 );
 
 const initialLayers = defaultPreviewLayers();
+const initialSamOn = defaultPreviewLayers(true);
 check(
-	"preview layers start with yolo and metrology on and sam reserved off",
-	initialLayers.yolo && initialLayers.metrology && !initialLayers.sam,
+	"preview layers start with yolo and metrology on and sam follows the setting",
+	initialLayers.yolo &&
+		initialLayers.metrology &&
+		!initialLayers.sam &&
+		initialSamOn.sam,
 );
 
-const toggledYolo = togglePreviewLayer(initialLayers, 1);
-const toggledBoth = togglePreviewLayer(toggledYolo, 2);
-const toggledSamUnavailable = togglePreviewLayer(toggledBoth, 3);
+const toggledYolo = togglePreviewLayer(initialSamOn, 8, true);
+const toggledBoth = togglePreviewLayer(toggledYolo, 9, true);
+const toggledSamOff = togglePreviewLayer(toggledBoth, 0, true);
+const toggledSamBackOn = togglePreviewLayer(toggledSamOff, 0, true);
+const samBlockedWhenDisabled = togglePreviewLayer(initialLayers, 0, false);
+const legacyKeysIgnored =
+	togglePreviewLayer(initialSamOn, 1, true) === initialSamOn &&
+	togglePreviewLayer(initialSamOn, 2, true) === initialSamOn &&
+	togglePreviewLayer(initialSamOn, 3, true) === initialSamOn;
 check(
-	"layer keys 1 and 2 toggle yolo and metrology while 3 stays off when unavailable",
+	"layer keys 8 and 9 toggle yolo and metrology while 0 toggles sam only when enabled and 1/2/3 are ignored",
 	!toggledYolo.yolo &&
 		toggledYolo.metrology &&
 		!toggledBoth.yolo &&
 		!toggledBoth.metrology &&
-		toggledSamUnavailable === toggledBoth,
-);
-
-const toggledSamAvailable = togglePreviewLayer(toggledYolo, 3, true);
-const toggledSamOff = togglePreviewLayer(toggledSamAvailable, 3, true);
-check(
-	"layer key 3 toggles sam when available",
-	toggledSamAvailable.sam && !toggledSamOff.sam,
+		!toggledSamOff.sam &&
+		toggledSamBackOn.sam &&
+		samBlockedWhenDisabled === initialLayers &&
+		!samBlockedWhenDisabled.sam &&
+		legacyKeysIgnored,
 );
 
 const roundTrippedLayers = readPreviewLayers(
 	serializePreviewLayers(toggledYolo),
 );
 const roundTrippedSam = readPreviewLayers(
-	serializePreviewLayers(toggledSamAvailable),
+	JSON.stringify({ yolo: false, metrology: true, sam: false }),
 	true,
 );
-const samIgnoredWhenUnavailable = readPreviewLayers(
-	serializePreviewLayers(toggledSamAvailable),
+const samOffDespiteLegacyJson = readPreviewLayers(
+	JSON.stringify({ yolo: true, metrology: true, sam: true }),
 	false,
 );
-const fallbackLayers = readPreviewLayers("{not-json");
+const fallbackLayers = readPreviewLayers("{not-json", true);
 check(
-	"preview layers serialize, restore, and fall back on invalid json",
+	"preview layers restore yolo/metrology while sam always follows the setting",
 	!roundTrippedLayers.yolo &&
 		roundTrippedLayers.metrology &&
 		!roundTrippedLayers.sam &&
+		!roundTrippedSam.yolo &&
+		roundTrippedSam.metrology &&
 		roundTrippedSam.sam &&
-		!samIgnoredWhenUnavailable.sam &&
+		!samOffDespiteLegacyJson.sam &&
 		fallbackLayers.yolo &&
 		fallbackLayers.metrology &&
-		!fallbackLayers.sam,
+		fallbackLayers.sam,
 );
 
 check(
