@@ -1922,6 +1922,7 @@ async function saveMetrology() {
 		current.metrology = metrologyDocument(previous);
 		const saved = await storeDocument(current);
 		applyMetrology(saved.metrology);
+		postPreviewMetrology(metrologyUseSam);
 		metrologyNotice = "Saved";
 	} catch (err: unknown) {
 		applyMetrology(previous);
@@ -3234,6 +3235,12 @@ function patchCameraExposureGain(
 function postPreviewAdmin() {
 	const channel = new BroadcastChannel(PREVIEW_CHANNEL);
 	channel.postMessage({ admin: unlocked });
+	channel.close();
+}
+
+function postPreviewMetrology(useSam: boolean) {
+	const channel = new BroadcastChannel(PREVIEW_CHANNEL);
+	channel.postMessage({ useSam });
 	channel.close();
 }
 

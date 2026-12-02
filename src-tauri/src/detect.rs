@@ -88,7 +88,7 @@ struct Detection {
         skip_serializing_if = "Option::is_none"
     )]
     dino_matches: Option<Vec<crate::catalog::DinoHit>>,
-    /// Simplified SAM 2.1 mask outline in sensor pixels. Preview Detect only when layer 3 is on.
+    /// Simplified SAM 2.1 mask outline in sensor pixels. Preview Detect only when Settings > Capture `useSam` is enabled.
     #[serde(
         default,
         rename = "samOutline",
@@ -1974,6 +1974,18 @@ fn catalogue_matched_ic(item: &Detection) -> Option<String> {
     })
 }
 
+fn sam_flags(
+    sam_outlines: bool,
+    metrology: &crate::metrology::MetrologySettings,
+    sam_ready: bool,
+    has_scale: bool,
+) -> (bool, bool) {
+    let use_sam = metrology.use_sam && sam_ready;
+    let want_visual_sam = sam_outlines && use_sam;
+    let want_metrology_sam = metrology.enabled && use_sam && has_scale;
+    (want_visual_sam, want_metrology_sam)
+}
+
 fn resolve_sam_segments(
     rgb: &[u8],
     width: u32,
@@ -2060,11 +2072,12 @@ fn detect_pixels(
     let bom_ics = crate::catalog::bom_ic_set(active_bom_ics);
     let metrology_settings = crate::metrology::settings_from(document.as_ref());
     let sam_ready = crate::sam::is_loaded();
-    let want_visual_sam = sam_outlines && sam_ready;
-    let want_metrology_sam = metrology_settings.enabled
-        && metrology_settings.use_sam
-        && sam_ready
-        && crate::metrology::has_camera_scale(document.as_ref(), width);
+    let (want_visual_sam, want_metrology_sam) = sam_flags(
+        sam_outlines,
+        &metrology_settings,
+        sam_ready,
+        crate::metrology::has_camera_scale(document.as_ref(), width),
+    );
     let sam_options = crate::sam::SamOptions {
         mask_threshold: metrology_settings.sam_mask_threshold,
         contour_epsilon: metrology_settings.sam_contour_epsilon,
@@ -2459,7 +2472,8 @@ pub async fn detect_image(
     // The same call keeps this RGB frame so a marquee can embed one crop without YOLO.
     // An optional confidence is the preview cutoff. The operator call omits it.
     // `dinoFeedback` asks for the top catalogue ICs on an RF-DETR preview.
-    // `samOutlines` runs SAM 2.1 box-prompted mask outlining for preview layer 3.
+    // `samOutlines` asks for SAM 2.1 box-prompted mask outlines on Preview Detect,
+    // gated by the Settings > Capture `metrology.useSam` checkbox.
     // The operator barcode call omits both, so that payload stays the same.
     let capture_references = capture_references.unwrap_or(false);
     let hold_references = hold_references.unwrap_or(false);
@@ -4072,5 +4086,27 @@ mod tests {
             assert!(segs[0][1].is_none(), "unmatched box should skip SAM metrology");
         }
         assert!(subset.iter().all(|item| item.sam_outline.is_none()));
+    }
+
+    #[test]
+    fn sam_flags_follow_use_sam_checkbox() {
+        let mut metrology = crate::metrology::settings_from(None);
+        metrology.enabled = true;
+        metrology.use_sam = true;
+        assert_eq!(sam_flags(true, &metrology, true, true), (true, true));
+        assert_eq!(sam_flags(false, &metrology, true, true), (false, true));
+
+        metrology.use_sam = false;
+        assert_eq!(sam_flags(true, &metrology, true, true), (false, false));
+        assert_eq!(sam_flags(false, &metrology, true, true), (false, false));
+
+        metrology.use_sam = true;
+        metrology.enabled = false;
+        assert_eq!(sam_flags(true, &metrology, true, true), (true, false));
+        assert_eq!(sam_flags(false, &metrology, true, true), (false, false));
+
+        metrology.enabled = true;
+        assert_eq!(sam_flags(true, &metrology, false, true), (false, false));
+        assert_eq!(sam_flags(false, &metrology, false, true), (false, false));
     }
 }

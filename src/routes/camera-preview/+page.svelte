@@ -47,9 +47,11 @@ import {
 import {
 	contourBounds,
 	layoutDimensions,
+	METROLOGY_DEFAULTS,
 	metrologySpans,
 	mismatchNote,
 	type OverlayBox,
+	readMetrology,
 	readMetrologyResult,
 } from "$lib/metrology";
 import {
@@ -263,11 +265,28 @@ let loadedH = 0;
 let imageError = "";
 let imageLoadId = 0;
 let samAvailable = false;
+let samUseSetting = METROLOGY_DEFAULTS.useSam;
+let samSessionOverride: boolean | null = null;
 let layers: PreviewLayers = defaultPreviewLayers();
 
+$: samToggleEnabled = samAvailable && samUseSetting;
+
+function syncSamLayer() {
+	if (!samAvailable || !samUseSetting) {
+		samSessionOverride = null;
+		if (layers.sam) layers = { ...layers, sam: false };
+		return;
+	}
+	const enabled = samSessionOverride ?? true;
+	if (layers.sam !== enabled) {
+		layers = { ...layers, sam: enabled };
+	}
+}
+
 function toggleLayer(slot: number) {
-	const next = togglePreviewLayer(layers, slot, samAvailable);
+	const next = togglePreviewLayer(layers, slot, samAvailable && samUseSetting);
 	if (next === layers) return;
+	if (slot === 0) samSessionOverride = next.sam;
 	layers = next;
 	try {
 		sessionStorage.setItem(PREVIEW_LAYERS_KEY, serializePreviewLayers(next));
@@ -280,27 +299,12 @@ async function refreshSamStatus() {
 	try {
 		const status = await invoke<{ loaded?: unknown }>("sam_status");
 		if (closed) return;
-		if (status?.loaded === true) {
-			samAvailable = true;
-			let savedSam = false;
-			try {
-				savedSam = readPreviewLayers(
-					sessionStorage.getItem(PREVIEW_LAYERS_KEY),
-					true,
-				).sam;
-			} catch {
-				savedSam = false;
-			}
-			layers = { ...layers, sam: savedSam };
-			return;
-		}
+		samAvailable = status?.loaded === true;
 	} catch {
 		if (closed) return;
+		samAvailable = false;
 	}
-	samAvailable = false;
-	if (layers.sam) {
-		layers = { ...layers, sam: false };
-	}
+	syncSamLayer();
 }
 
 $: shownMarquee = marqueeDraft ?? marquee;
@@ -1009,7 +1013,7 @@ function onKeyDown(event: KeyboardEvent) {
 		!event.metaKey &&
 		!event.altKey &&
 		!typingTarget(event) &&
-		(event.key === "1" || event.key === "2" || event.key === "3")
+		(event.key === "8" || event.key === "9" || event.key === "0")
 	) {
 		event.preventDefault();
 		toggleLayer(Number(event.key));
@@ -1956,12 +1960,20 @@ async function refreshModel() {
 	const loadId = ++modelLoadId;
 	try {
 		const listed = await invoke<unknown>("list_vision_models");
-		const config = await invoke<{ model?: unknown; matchThreshold?: unknown }>(
-			"load_local_config",
-		);
+		const config = await invoke<{
+			model?: unknown;
+			matchThreshold?: unknown;
+			metrology?: unknown;
+		}>("load_local_config");
 		if (closed || loadId !== modelLoadId) return;
 		modelReady = activeOnnx(config.model, readNames(listed)).length > 0;
 		matchThreshold = readMatchThreshold(config.matchThreshold);
+		const nextUseSam = readMetrology(config.metrology).useSam;
+		if (nextUseSam !== samUseSetting) {
+			samSessionOverride = null;
+			samUseSetting = nextUseSam;
+		}
+		syncSamLayer();
 	} catch {
 		if (closed || loadId !== modelLoadId) return;
 		modelReady = false;
@@ -1984,7 +1996,7 @@ async function runDetect() {
 	}
 	const gen = ++detectGeneration;
 	const camera = index;
-	const wantSam = samAvailable && layers.sam;
+	const wantSam = samUseSetting && (samSessionOverride ?? true);
 	detectBusy = true;
 	detectNote = "";
 	detectWarning = "";
@@ -2484,9 +2496,12 @@ onMount(() => {
 	if (initial !== null) index = initial;
 	cameraChoices = [index];
 	try {
-		layers = readPreviewLayers(sessionStorage.getItem(PREVIEW_LAYERS_KEY));
+		layers = readPreviewLayers(
+			sessionStorage.getItem(PREVIEW_LAYERS_KEY),
+			samAvailable && samUseSetting,
+		);
 	} catch {
-		layers = defaultPreviewLayers();
+		layers = defaultPreviewLayers(samAvailable && samUseSetting);
 	}
 	applyAdmin(readAdmin(params));
 	void retitle(index);
@@ -2495,6 +2510,11 @@ onMount(() => {
 	channel.onmessage = (event) => {
 		if (event.data && typeof event.data.admin === "boolean") {
 			applyAdmin(event.data.admin);
+		}
+		if (event.data && typeof event.data.useSam === "boolean") {
+			samSessionOverride = null;
+			samUseSetting = event.data.useSam;
+			syncSamLayer();
 		}
 		if (event.data && "displayFps" in event.data) {
 			displayFpsPinned = true;
@@ -2688,36 +2708,44 @@ onDestroy(() => {
 					class="inline-flex h-6 w-6 cursor-pointer items-center justify-center border text-[11px] font-semibold {layerSquareClass(layers.yolo, true)}"
 					aria-pressed={layers.yolo}
 					aria-label="YOLO boxes"
-					title="1: YOLO boxes"
-					data-layer-toggle="1"
-					on:click={() => toggleLayer(1)}
+					title="8: YOLO boxes"
+					data-layer-toggle="8"
+					on:click={() => toggleLayer(8)}
 				>
-					1
+					8
 				</button>
 				<button
 					type="button"
 					class="inline-flex h-6 w-6 cursor-pointer items-center justify-center border text-[11px] font-semibold {layerSquareClass(layers.metrology, true)}"
 					aria-pressed={layers.metrology}
 					aria-label="OpenCV metrology overlays"
-					title="2: OpenCV metrology overlays"
-					data-layer-toggle="2"
-					on:click={() => toggleLayer(2)}
+					title="9: OpenCV metrology overlays"
+					data-layer-toggle="9"
+					on:click={() => toggleLayer(9)}
 				>
-					2
+					9
 				</button>
 				<button
 					type="button"
-					class="inline-flex h-6 w-6 items-center justify-center border text-[11px] font-semibold {samAvailable
+					class="inline-flex h-6 w-6 items-center justify-center border text-[11px] font-semibold {samToggleEnabled
 						? 'cursor-pointer'
-						: 'cursor-not-allowed'} {layerSquareClass(layers.sam, samAvailable)}"
-					disabled={!samAvailable}
-					aria-pressed={samAvailable ? layers.sam : undefined}
-					aria-label={samAvailable ? "SAM mask outlines" : "SAM (unavailable)"}
-					title={samAvailable ? "3: SAM mask outlines" : "3: SAM (unavailable)"}
-					data-layer-toggle="3"
-					on:click={() => toggleLayer(3)}
+						: 'cursor-not-allowed'} {layerSquareClass(layers.sam, samToggleEnabled)}"
+					disabled={!samToggleEnabled}
+					aria-pressed={samToggleEnabled ? layers.sam : undefined}
+					aria-label={samToggleEnabled
+						? "SAM mask outlines"
+						: !samAvailable
+							? "SAM (unavailable)"
+							: "SAM (off in Settings > Capture)"}
+					title={samToggleEnabled
+						? "0: SAM mask outlines"
+						: !samAvailable
+							? "0: SAM (unavailable)"
+							: "0: SAM (off in Settings > Capture)"}
+					data-layer-toggle="0"
+					on:click={() => toggleLayer(0)}
 				>
-					3
+					0
 				</button>
 			</div>
 			<span class="h-4 w-px shrink-0 bg-neutral-700" aria-hidden="true"></span>

@@ -6,32 +6,32 @@ export type PreviewLayers = {
 	sam: boolean;
 };
 
-export function defaultPreviewLayers(): PreviewLayers {
+export function defaultPreviewLayers(samEnabled = false): PreviewLayers {
 	return {
 		yolo: true,
 		metrology: true,
-		sam: false,
+		sam: samEnabled,
 	};
 }
 
-/** Toggle layer 1 (YOLO), 2 (OpenCV metrology), or 3 (SAM when available). */
+/** Toggle layer 8 (YOLO), 9 (OpenCV metrology), or 0 (SAM when enabled in Settings > Capture). */
 export function togglePreviewLayer(
 	layers: PreviewLayers,
 	slot: number,
-	samAvailable = false,
+	samEnabled = false,
 ): PreviewLayers {
-	if (slot === 1) return { ...layers, yolo: !layers.yolo };
-	if (slot === 2) return { ...layers, metrology: !layers.metrology };
-	if (slot === 3 && samAvailable) return { ...layers, sam: !layers.sam };
+	if (slot === 8) return { ...layers, yolo: !layers.yolo };
+	if (slot === 9) return { ...layers, metrology: !layers.metrology };
+	if (slot === 0 && samEnabled) return { ...layers, sam: !layers.sam };
 	return layers;
 }
 
-/** Restore session layer visibility, falling back to defaults on missing or invalid JSON. */
+/** Restore session layer visibility; SAM always follows the saved Settings > Capture checkbox. */
 export function readPreviewLayers(
 	raw: string | null,
-	samAvailable = false,
+	samEnabled = false,
 ): PreviewLayers {
-	const defaults = defaultPreviewLayers();
+	const defaults = defaultPreviewLayers(samEnabled);
 	if (!raw) return defaults;
 	try {
 		const parsed = JSON.parse(raw) as Record<string, unknown> | null;
@@ -44,8 +44,7 @@ export function readPreviewLayers(
 				typeof parsed.metrology === "boolean"
 					? parsed.metrology
 					: defaults.metrology,
-			sam:
-				samAvailable && typeof parsed.sam === "boolean" ? parsed.sam : false,
+			sam: samEnabled,
 		};
 	} catch {
 		return defaults;
@@ -56,7 +55,6 @@ export function serializePreviewLayers(layers: PreviewLayers): string {
 	return JSON.stringify({
 		yolo: layers.yolo,
 		metrology: layers.metrology,
-		sam: layers.sam,
 	});
 }
 
