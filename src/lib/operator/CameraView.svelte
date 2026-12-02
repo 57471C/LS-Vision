@@ -63,7 +63,6 @@ const {
 	rememberPaneSize,
 	resumeLiveFeed,
 	toggleDetectSlot,
-	zoom,
 } = useOperator();
 
 type SnapshotView = {
@@ -177,21 +176,12 @@ function paneProjection(
 	paneHeight: number,
 	frameWidth: number,
 	frameHeight: number,
-	zoom: { width: number; height: number } | null,
 ): { scale: number; originX: number; originY: number } | null {
-	let scale = 1;
-	let originX = 0;
-	let originY = 0;
-	if (zoom) {
-		scale = zoom.width / paneWidth;
-	} else if (frameWidth > 0 && frameHeight > 0) {
-		scale = Math.min(frameWidth / paneWidth, frameHeight / paneHeight);
-		originX = (frameWidth - paneWidth * scale) / 2;
-		originY = (frameHeight - paneHeight * scale) / 2;
-	} else {
-		return null;
-	}
+	if (frameWidth <= 0 || frameHeight <= 0) return null;
+	const scale = Math.min(frameWidth / paneWidth, frameHeight / paneHeight);
 	if (!Number.isFinite(scale) || scale <= 0) return null;
+	const originX = (frameWidth - paneWidth * scale) / 2;
+	const originY = (frameHeight - paneHeight * scale) / 2;
 	return { scale, originX, originY };
 }
 
@@ -202,10 +192,6 @@ function detectionMarks(
 	frameWidth: number,
 	frameHeight: number,
 	detections: Detection[],
-	zoom: {
-		width: number;
-		height: number;
-	} | null,
 	bomParts: { ic: string }[] | null,
 	admin: boolean,
 	hoverKey: string,
@@ -219,7 +205,6 @@ function detectionMarks(
 		paneHeight,
 		frameWidth,
 		frameHeight,
-		zoom,
 	);
 	if (!proj) return [];
 	const { scale, originX, originY } = proj;
@@ -409,7 +394,6 @@ function liveDemoMarks(
 	frameWidth: number,
 	frameHeight: number,
 	boxes: LiveDemoBox[],
-	zoom: { width: number; height: number } | null,
 ): LiveDemoMark[] {
 	if (
 		!liveDemo ||
@@ -424,7 +408,6 @@ function liveDemoMarks(
 		paneHeight,
 		frameWidth,
 		frameHeight,
-		zoom,
 	);
 	if (!proj) return [];
 	const { scale, originX, originY } = proj;
@@ -513,7 +496,7 @@ $: if (Number($operator.cameraIndex) !== scaleCamera) {
 }
 
 $: measureBox = measureFrameBox(
-	$zoom,
+	null,
 	$operator.frameWidth,
 	$operator.frameHeight,
 	$operator.paneWidth,
@@ -640,7 +623,6 @@ $: hitMarks = detectionMarks(
 	$operator.frameWidth,
 	$operator.frameHeight,
 	overlayBoxes,
-	$zoom,
 	$operator.bom?.parts ?? null,
 	$operator.admin,
 	"",
@@ -653,7 +635,6 @@ $: snapshotMarks = detectionMarks(
 	$operator.frameWidth,
 	$operator.frameHeight,
 	overlayBoxes,
-	$zoom,
 	$operator.bom?.parts ?? null,
 	$operator.admin,
 	$operator.detectState === "done" ? hoveredKey : "",
@@ -667,7 +648,6 @@ $: liveMarks = liveDemoMarks(
 	$operator.frameWidth,
 	$operator.frameHeight,
 	$operator.liveDemoBoxes,
-	$zoom,
 );
 
 $: {
@@ -683,8 +663,8 @@ function snapshotPoint(event: PointerEvent): { x: number; y: number } | null {
 	if (!host || !$operator.snapshot || $operator.detectState !== "done")
 		return null;
 	const rect = host.getBoundingClientRect();
-	const viewW = $zoom ? $zoom.width : $operator.frameWidth;
-	const viewH = $zoom ? $zoom.height : $operator.frameHeight;
+	const viewW = $operator.frameWidth;
+	const viewH = $operator.frameHeight;
 	if (rect.width < 1 || rect.height < 1 || viewW < 1 || viewH < 1) return null;
 	const x = ((event.clientX - rect.left) / rect.width) * viewW;
 	const y = ((event.clientY - rect.top) / rect.height) * viewH;
@@ -820,17 +800,11 @@ $: if (hoverStatus && hoverStatus !== loggedHover) {
 		on:pointerleave={onSnapshotPointerLeave}
 	>
 		{#if $operator.snapshot || ($operator.feedOn && $cameraFeedOn)}
-			<div
-				bind:this={imageHost}
-				class="absolute {$zoom ? '' : 'inset-0'}"
-				style={$zoom
-					? `left:${$zoom.left}px;top:${$zoom.top}px;width:${$zoom.width}px;height:${$zoom.height}px;`
-					: ""}
-			>
+			<div bind:this={imageHost} class="absolute inset-0">
 				{#if $operator.feedOn && $cameraFeedOn}
 					<canvas
 						bind:this={refs.liveCanvas}
-						class="pointer-events-none h-full w-full {$zoom ? 'object-fill' : 'object-contain'}"
+						class="pointer-events-none h-full w-full object-contain"
 						class:invisible={Boolean($operator.snapshot) || !$operator.livePainted}
 						aria-label="Camera feed"
 					></canvas>
@@ -849,7 +823,7 @@ $: if (hoverStatus && hoverStatus !== loggedHover) {
 							: `Snapshot of kit ${$operator.snapshot.kitCode}`}
 						class="pointer-events-none {$operator.feedOn && $cameraFeedOn
 							? 'absolute inset-0 z-0'
-							: 'relative z-0'} h-full w-full {$zoom ? 'object-fill' : 'object-contain'}"
+							: 'relative z-0'} h-full w-full object-contain"
 						on:load={imageLoaded}
 					/>
 				{/if}
@@ -859,33 +833,8 @@ $: if (hoverStatus && hoverStatus !== loggedHover) {
 						<svg
 							class="pointer-events-none absolute inset-0 z-10 h-full w-full"
 							viewBox="0 0 {$operator.paneWidth} {$operator.paneHeight}"
-							preserveAspectRatio={$zoom ? "none" : "xMidYMid meet"}
+							preserveAspectRatio="xMidYMid meet"
 						>
-							{#if slots.length === 1 && $zoom}
-								{@const only = slots[0].roi}
-								{@const x = only.x * $operator.paneWidth}
-								{@const y = only.y * $operator.paneHeight}
-								{@const w = only.w * $operator.paneWidth}
-								{@const h = only.h * $operator.paneHeight}
-								<rect x="0" y="0" width={$operator.paneWidth} height={y} fill="black" fill-opacity="0.45" />
-								<rect
-									x="0"
-									y={y + h}
-									width={$operator.paneWidth}
-									height={$operator.paneHeight - (y + h)}
-									fill="black"
-									fill-opacity="0.45"
-								/>
-								<rect x="0" y={y} width={x} height={h} fill="black" fill-opacity="0.45" />
-								<rect
-									x={x + w}
-									y={y}
-									width={$operator.paneWidth - (x + w)}
-									height={h}
-									fill="black"
-									fill-opacity="0.45"
-								/>
-							{/if}
 							{#each slots as item (item.slot)}
 								{@const x = item.roi.x * $operator.paneWidth}
 								{@const y = item.roi.y * $operator.paneHeight}
@@ -943,8 +892,8 @@ $: if (hoverStatus && hoverStatus !== loggedHover) {
 					{/if}
 				{/if}
 				{#if $operator.liveDemo && !$operator.snapshot && $operator.feedOn && $cameraFeedOn && $operator.paneWidth > 0 && $operator.paneHeight > 0 && liveMarks.length > 0}
-					{@const viewW = $zoom ? $zoom.width : $operator.frameWidth}
-					{@const viewH = $zoom ? $zoom.height : $operator.frameHeight}
+					{@const viewW = $operator.frameWidth}
+					{@const viewH = $operator.frameHeight}
 					{#if viewW > 0 && viewH > 0}
 						<svg
 							class="pointer-events-none absolute inset-0 z-[16] h-full w-full overflow-hidden"
@@ -1013,8 +962,8 @@ $: if (hoverStatus && hoverStatus !== loggedHover) {
 					{/if}
 				{/if}
 				{#if $operator.snapshot && $operator.paneWidth > 0 && $operator.paneHeight > 0 && overlayBoxes.length > 0}
-					{@const viewW = $zoom ? $zoom.width : $operator.frameWidth}
-					{@const viewH = $zoom ? $zoom.height : $operator.frameHeight}
+					{@const viewW = $operator.frameWidth}
+					{@const viewH = $operator.frameHeight}
 					{#if (snapshotMarks.length > 0 || hitMarks.length > 0) && viewW > 0 && viewH > 0}
 						<svg
 							class="pointer-events-none absolute inset-0 z-[16] h-full w-full overflow-hidden"
@@ -1184,19 +1133,11 @@ $: if (hoverStatus && hoverStatus !== loggedHover) {
 			</div>
 		{/if}
 		{#if $operator.snapshot}
-			<div
-				class="pointer-events-none absolute left-3 top-3 z-20 bg-neutral-950/80 {$zoom
-					? 'px-2 py-1'
-					: 'px-3 py-2'}"
-			>
-				<p
-					class="font-mono font-semibold leading-none text-white {$zoom
-						? 'text-sm'
-						: 'text-3xl'}"
-				>
+			<div class="pointer-events-none absolute left-3 top-3 z-20 bg-neutral-950/80 px-3 py-2">
+				<p class="font-mono text-3xl font-semibold leading-none text-white">
 					{$operator.snapshot.kitCode}
 				</p>
-				<p class="mt-1 text-neutral-300 {$zoom ? 'text-[11px]' : 'text-sm'}">
+				<p class="mt-1 text-sm text-neutral-300">
 					Taken {$operator.snapshot.takenAt}
 				</p>
 			</div>

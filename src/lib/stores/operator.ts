@@ -1,11 +1,7 @@
 import { getContext, setContext } from "svelte";
 import { derived, type Readable, type Writable } from "svelte/store";
 import type { CatalogMatch, TwoPassMatch } from "$lib/catalog-match";
-import {
-	type DetectRoi,
-	emptyDetectRois,
-	soleDetectRoi,
-} from "$lib/detect-rois";
+import { type DetectRoi, emptyDetectRois } from "$lib/detect-rois";
 import type { MetrologyResult } from "$lib/metrology";
 import type { ConsoleLine } from "$lib/operator/console";
 import type { LiveDemoBox } from "$lib/operator/live-tracker";
@@ -75,13 +71,6 @@ export type BomView = {
 };
 
 export type DraftMark = {
-	left: number;
-	top: number;
-	width: number;
-	height: number;
-};
-
-export type ZoomFrame = {
 	left: number;
 	top: number;
 	width: number;
@@ -211,34 +200,6 @@ export function initialOperator(): OperatorState {
 	};
 }
 
-function zoomFrame(
-	drawing: boolean,
-	detectRois: readonly (DetectRoi | null)[],
-	paneWidth: number,
-	paneHeight: number,
-	frameWidth: number,
-	frameHeight: number,
-): ZoomFrame | null {
-	// While drawing, keep the whole still so the new box can start anywhere.
-	// More than one saved slot stays on the full frame so every box is visible.
-	const detectRoi = soleDetectRoi(detectRois);
-	if (drawing || !detectRoi || !detectRoi.enabled) return null;
-	if (paneWidth < 1 || paneHeight < 1 || frameWidth < 1 || frameHeight < 1)
-		return null;
-	const roiW = detectRoi.w * paneWidth;
-	const roiH = detectRoi.h * paneHeight;
-	if (roiW < 1 || roiH < 1) return null;
-	const scale = Math.min(frameWidth / roiW, frameHeight / roiH);
-	const roiViewW = roiW * scale;
-	const roiViewH = roiH * scale;
-	return {
-		left: (frameWidth - roiViewW) / 2 - detectRoi.x * paneWidth * scale,
-		top: (frameHeight - roiViewH) / 2 - detectRoi.y * paneHeight * scale,
-		width: paneWidth * scale,
-		height: paneHeight * scale,
-	};
-}
-
 // Values from 0 to 1 are a portion of the frame. Anything larger is pixels.
 export function pixelBarcodeRoi(
 	roi: BarcodeRoi | null,
@@ -315,7 +276,6 @@ export type OperatorStores = {
 	operator: Writable<OperatorState>;
 	camerasMissing: Readable<boolean>;
 	cameraFeedOn: Readable<boolean>;
-	zoom: Readable<ZoomFrame | null>;
 	barcodeOverlay: Readable<BarcodeRoi | null>;
 } & OperatorSession;
 
@@ -334,23 +294,12 @@ export function createOperatorViews(operator: Writable<OperatorState>) {
 				state.cameraIndexes.includes(Number(state.cameraIndex))) ||
 			(state.cameraLookupFailed && !state.camerasReady),
 	);
-	// {@const zoom = zoomFrame()} is compiled with untrack, so a saved region never zoomed.
-	const zoom = derived(operator, (state) =>
-		zoomFrame(
-			state.drawing,
-			state.detectRois,
-			state.paneWidth,
-			state.paneHeight,
-			state.frameWidth,
-			state.frameHeight,
-		),
-	);
 	const barcodeOverlay = derived(operator, (state) =>
 		state.barcodeScanDisabled
 			? null
 			: pixelBarcodeRoi(state.barcodeRoi, state.paneWidth, state.paneHeight),
 	);
-	return { camerasMissing, cameraFeedOn, zoom, barcodeOverlay };
+	return { camerasMissing, cameraFeedOn, barcodeOverlay };
 }
 
 export function provideOperator(stores: OperatorStores): void {
