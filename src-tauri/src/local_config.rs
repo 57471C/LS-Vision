@@ -260,6 +260,7 @@ fn default_config() -> Value {
         "baseUrl": "http://marker:8080",
         "key": ""
     });
+    config["cropRoi"] = Value::Null;
     config
 }
 

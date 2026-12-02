@@ -209,7 +209,16 @@ impl UvcBackend {
 impl InspectionCamera for UvcBackend {
     fn capture_frame(&mut self) -> Result<image::RgbImage, CameraError> {
         let frame = fetch_frame(self.index, true)?;
-        let (rgb, width, height) = use_frame(&frame, rgb_frame)?;
+        let (mut rgb, mut width, mut height) = use_frame(&frame, rgb_frame)?;
+        if rotate_180_for(self.index) {
+            rotate_rgb_180(&mut rgb);
+        }
+        if let Some(roi) = crop_roi_active() {
+            let (cropped, cw, ch) = crop_rgb(&rgb, width, height, roi)?;
+            rgb = cropped;
+            width = cw;
+            height = ch;
+        }
         RgbImage::from_raw(width, height, rgb)
             .ok_or_else(|| "Could not build the camera image.".into())
     }
@@ -235,13 +244,13 @@ mod pylon;
 
 pub use pylon::PylonBackend;
 use pixels::{
-    encode_full_preview_oriented, encode_preview_oriented, rgb_frame, rgb_preview_frame,
-    rotate_rgb_180,
+    crop_rgb, encode_full_preview_cropped, encode_preview_cropped, rgb_frame, rgb_preview_frame,
+    rotate_rgb_180, scale_rgb,
 };
 #[cfg(test)]
 use pixels::{
-    encode_frame, encode_full_preview, encode_preview, nv12_to_rgb, preview_size,
-    rotate_nv12_180, scale_nv12, yuy2_to_rgb,
+    encode_frame, encode_full_preview, encode_full_preview_oriented, encode_preview,
+    encode_preview_oriented, nv12_to_rgb, preview_size, rotate_nv12_180, scale_nv12, yuy2_to_rgb,
 };
 use pylon::{exposure_config_to_us, handle_pylon_job};
 #[cfg(test)]
@@ -533,16 +542,36 @@ pub(crate) fn grab_live_rgb(
         return Err("Camera index must be from 0 to 32.".to_string());
     }
     let frame = fetch_frame(cam_index, true)?;
-    let (mut data, width, height) = use_frame(
-        &frame,
-        if preview_res {
-            rgb_preview_frame
-        } else {
-            rgb_frame
-        },
-    )?;
-    if rotate_180_for(cam_index) {
+    let crop = crop_roi_active();
+    let rotate = rotate_180_for(cam_index);
+    let (mut data, mut width, mut height) = if crop.is_some() {
+        use_frame(&frame, rgb_frame)?
+    } else {
+        use_frame(
+            &frame,
+            if preview_res {
+                rgb_preview_frame
+            } else {
+                rgb_frame
+            },
+        )?
+    };
+    if rotate {
         rotate_rgb_180(&mut data);
+    }
+    if let Some(roi) = crop {
+        let (cropped, cw, ch) = crop_rgb(&data, width, height, roi)?;
+        data = cropped;
+        width = cw;
+        height = ch;
+        if preview_res {
+            let (pw, ph) = pixels::preview_size(width, height);
+            if pw != width || ph != height {
+                data = scale_rgb(&data, width, height, pw, ph)?;
+                width = pw;
+                height = ph;
+            }
+        }
     }
     Ok(crate::frame::RawFrame {
         width,
@@ -565,10 +594,21 @@ fn store_still(
         FrameFetch::Done(response) => return response,
     };
     let rotate = rotate_180_for(cam_index);
+    let crop = crop_roi_active();
     let raw = match use_frame(&frame, rgb_frame) {
-        Ok((mut data, width, height)) => {
+        Ok((mut data, mut width, mut height)) => {
             if rotate {
                 rotate_rgb_180(&mut data);
+            }
+            if let Some(roi) = crop {
+                match crop_rgb(&data, width, height, roi) {
+                    Ok((cropped, cw, ch)) => {
+                        data = cropped;
+                        width = cw;
+                        height = ch;
+                    }
+                    Err(message) => return Ok(fail(&message)),
+                }
             }
             crate::frame::RawFrame {
                 width,
@@ -611,23 +651,32 @@ fn test_latest() -> &'static Mutex<Option<crate::frame::RawFrame>> {
 /// Latest frame, scaled to fit in 1280×720 unless `full_res` is true. The open
 /// mode is unchanged, so a later `capture_snapshot` is still the full selected resolution.
 #[tauri::command]
-pub fn capture_preview(index: Option<u32>, full_res: Option<bool>) -> Result<Value, String> {
+pub fn capture_preview(
+    index: Option<u32>,
+    full_res: Option<bool>,
+    ignore_crop: Option<bool>,
+) -> Result<Value, String> {
     let cam_index = index.unwrap_or_else(saved_index);
     let frame = match command_frame(Some(cam_index), false) {
         FrameFetch::Ready(frame) => frame,
         FrameFetch::Done(response) => return response,
     };
     let rotate = rotate_180_for(cam_index);
+    let crop = if ignore_crop.unwrap_or(false) {
+        None
+    } else {
+        crop_roi_active()
+    };
     let full = full_res.unwrap_or(false);
     match use_frame(&frame, |bytes, mode| {
         if full {
-            encode_full_preview_oriented(bytes, mode, rotate)
+            encode_full_preview_cropped(bytes, mode, rotate, crop)
         } else {
-            encode_preview_oriented(bytes, mode, rotate)
+            encode_preview_cropped(bytes, mode, rotate, crop)
         }
     }) {
-        Ok((jpeg, preview_width, preview_height)) => {
-            let mut body = snapshot_body(&frame, &jpeg, frame.width, frame.height);
+        Ok((jpeg, preview_width, preview_height, full_width, full_height)) => {
+            let mut body = snapshot_body(&frame, &jpeg, full_width, full_height);
             if let Some(object) = body.as_object_mut() {
                 object.insert("previewWidth".to_string(), json!(preview_width));
                 object.insert("previewHeight".to_string(), json!(preview_height));
@@ -1635,9 +1684,37 @@ fn focus_device_value(percent: u32, min: i32, max: i32, step: i32) -> i32 {
     aligned.min(aligned_max) as i32
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CropRoi {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+pub(crate) fn parse_crop_roi(value: &Value) -> Option<CropRoi> {
+    let map = value.as_object()?;
+    let x = map.get("x")?.as_f64()?;
+    let y = map.get("y")?.as_f64()?;
+    let w = map.get("w")?.as_f64()?;
+    let h = map.get("h")?.as_f64()?;
+    if ![x, y, w, h].into_iter().all(f64::is_finite) {
+        return None;
+    }
+    if x < 0.0 || y < 0.0 || w < 0.01 || h < 0.01 || w > 1.0 || h > 1.0 {
+        return None;
+    }
+    if x + w > 1.0001 || y + h > 1.0001 {
+        return None;
+    }
+    Some(CropRoi { x, y, w, h })
+}
+
+#[derive(Clone)]
 struct RotateCache {
     by_index: HashMap<u32, bool>,
     active: Option<(u32, bool)>,
+    crop_roi: Option<CropRoi>,
 }
 
 static ROTATE_CACHE: OnceLock<Mutex<Option<RotateCache>>> = OnceLock::new();
@@ -1651,6 +1728,7 @@ pub(crate) fn invalidate_rotate_cache() {
 }
 
 /// A boolean in `byIndex` wins; missing means follow top-level `rotate180` if active, else false.
+#[cfg(test)]
 fn stored_rotate180(camera: &Value, index: u32) -> bool {
     let Some(camera) = camera.as_object() else {
         return false;
@@ -1676,6 +1754,45 @@ fn stored_rotate180(camera: &Value, index: u32) -> bool {
     false
 }
 
+fn load_camera_cache() -> Option<RotateCache> {
+    let root = local_config::project_root().ok()?;
+    let config = local_config::load_document(&root).ok()?;
+    let crop_roi = config.get("cropRoi").and_then(parse_crop_roi);
+    let mut by_index_map = HashMap::new();
+    let mut active = None;
+    if let Some(camera) = config.get("camera") {
+        if let Some(by_index) = camera.get("byIndex").and_then(Value::as_object) {
+            for (key, record) in by_index {
+                if let Ok(cam_idx) = key.parse::<u32>() {
+                    let flag = record
+                        .get("rotate180")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    by_index_map.insert(cam_idx, flag);
+                }
+            }
+        }
+        active = camera
+            .get("index")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .map(|active_idx| {
+                let flag = camera
+                    .get("rotate180")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                (active_idx, flag)
+            });
+    }
+    let cache = RotateCache {
+        by_index: by_index_map,
+        active,
+        crop_roi,
+    };
+    *lock(rotate_cache()) = Some(cache.clone());
+    Some(cache)
+}
+
 fn rotate_180_for(index: u32) -> bool {
     {
         let guard = lock(rotate_cache());
@@ -1691,44 +1808,28 @@ fn rotate_180_for(index: u32) -> bool {
             return false;
         }
     }
-    let Ok(root) = local_config::project_root() else {
+    let Some(cache) = load_camera_cache() else {
         return false;
     };
-    let Ok(config) = local_config::load_document(&root) else {
-        return false;
-    };
-    let Some(camera) = config.get("camera") else {
-        return false;
-    };
-    let mut by_index_map = HashMap::new();
-    if let Some(by_index) = camera.get("byIndex").and_then(Value::as_object) {
-        for (key, record) in by_index {
-            if let Ok(cam_idx) = key.parse::<u32>() {
-                let flag = record
-                    .get("rotate180")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                by_index_map.insert(cam_idx, flag);
-            }
+    if let Some(&flag) = cache.by_index.get(&index) {
+        return flag;
+    }
+    if let Some((active_idx, flag)) = cache.active
+        && active_idx == index
+    {
+        return flag;
+    }
+    false
+}
+
+fn crop_roi_active() -> Option<CropRoi> {
+    {
+        let guard = lock(rotate_cache());
+        if let Some(cache) = guard.as_ref() {
+            return cache.crop_roi;
         }
     }
-    let active = camera
-        .get("index")
-        .and_then(Value::as_u64)
-        .and_then(|value| u32::try_from(value).ok())
-        .map(|active_idx| {
-            let flag = camera
-                .get("rotate180")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            (active_idx, flag)
-        });
-    let result = stored_rotate180(camera, index);
-    *lock(rotate_cache()) = Some(RotateCache {
-        by_index: by_index_map,
-        active,
-    });
-    result
+    load_camera_cache().and_then(|cache| cache.crop_roi)
 }
 
 /// Write `exposureAbsolute` and `gain` onto this camera's `byIndex` record and driver settings.
@@ -2749,7 +2850,7 @@ mod tests {
             let _ = capture_still(Some(index)).expect("open");
             thread::sleep(Duration::from_millis(400));
             let started = Instant::now();
-            let body = capture_preview(Some(index), None).expect("preview");
+            let body = capture_preview(Some(index), None, None).expect("preview");
             eprintln!(
                 "camera {index} preview encode {} ms capture {}x{} preview {}x{} fps={} jpeg_chars={}",
                 started.elapsed().as_millis(),
@@ -2771,7 +2872,7 @@ mod tests {
             assert!(fps > 20.0, "camera {index} capture fps {fps}: {body}");
             for step in 0..3 {
                 thread::sleep(Duration::from_millis(66));
-                let body = capture_preview(Some(index), None).expect("preview");
+                let body = capture_preview(Some(index), None, None).expect("preview");
                 let fps = body["fps"].as_f64().unwrap_or(0.0);
                 eprintln!(
                     "camera {index} preview step {step} fps={fps} {}x{}",
@@ -3095,7 +3196,7 @@ mod tests {
         assert_eq!(focus["status"], "pass", "{focus}");
         assert_eq!(focus["focus"], 25);
 
-        let preview = capture_preview(Some(index), None).expect("preview");
+        let preview = capture_preview(Some(index), None, None).expect("preview");
         assert_eq!(preview["status"], "pass", "{preview}");
         let image = preview["image"].as_str().unwrap_or("");
         assert!(image.starts_with("data:image/jpeg"), "{preview}");
@@ -3105,7 +3206,7 @@ mod tests {
         assert!(still["width"].as_u64().unwrap_or(0) > 0, "{still}");
         assert!(still["height"].as_u64().unwrap_or(0) > 0, "{still}");
 
-        let again = capture_preview(Some(index), None).expect("preview continues");
+        let again = capture_preview(Some(index), None, None).expect("preview continues");
         assert_eq!(again["status"], "pass", "{again}");
         assert!(
             again["image"]
@@ -3268,5 +3369,103 @@ mod tests {
         assert_eq!(config["camera"]["byIndex"]["1"]["exposureAbsolute"], 200);
         assert_eq!(config["camera"]["byIndex"]["1"]["gain"], 6.5);
         assert_eq!(config["camera"]["pylonSettings"]["gainDb"], 6.5);
+    }
+
+    #[test]
+    fn parse_crop_roi_validates_and_rejects_invalid_values() {
+        let valid = json!({ "x": 0.1, "y": 0.2, "w": 0.5, "h": 0.6 });
+        let parsed = parse_crop_roi(&valid).expect("valid cropRoi");
+        assert!((parsed.x - 0.1).abs() < 1e-9);
+        assert!((parsed.y - 0.2).abs() < 1e-9);
+        assert!((parsed.w - 0.5).abs() < 1e-9);
+        assert!((parsed.h - 0.6).abs() < 1e-9);
+
+        assert!(parse_crop_roi(&Value::Null).is_none());
+        assert!(parse_crop_roi(&json!({ "x": -0.1, "y": 0.0, "w": 0.5, "h": 0.5 })).is_none());
+        assert!(parse_crop_roi(&json!({ "x": 0.0, "y": 0.0, "w": 0.005, "h": 0.5 })).is_none());
+        assert!(parse_crop_roi(&json!({ "x": 0.6, "y": 0.0, "w": 0.5, "h": 0.5 })).is_none());
+        assert!(parse_crop_roi(&json!({ "x": 0.0, "y": 0.6, "w": 0.5, "h": 0.5 })).is_none());
+    }
+
+    #[test]
+    fn crop_rgb_extracts_exact_subregion_and_clamps_bounds() {
+        // 4x4 RGB image where pixel (x, y) is [x, y, x + y]
+        let mut rgb = Vec::with_capacity(4 * 4 * 3);
+        for y in 0..4u8 {
+            for x in 0..4u8 {
+                rgb.extend_from_slice(&[x, y, x + y]);
+            }
+        }
+        let roi = CropRoi {
+            x: 0.25,
+            y: 0.5,
+            w: 0.5,
+            h: 0.5,
+        };
+        let (cropped, cw, ch) = crop_rgb(&rgb, 4, 4, roi).unwrap();
+        assert_eq!((cw, ch), (2, 2));
+        // Expected pixels: (1,2), (2,2), (1,3), (2,3)
+        assert_eq!(
+            cropped,
+            vec![1, 2, 3, 2, 2, 4, 1, 3, 4, 2, 3, 5]
+        );
+
+        let tiny = CropRoi {
+            x: 0.99,
+            y: 0.99,
+            w: 0.01,
+            h: 0.01,
+        };
+        let (clamped, tw, th) = crop_rgb(&rgb, 4, 4, tiny).unwrap();
+        assert_eq!((tw, th), (1, 1));
+        assert_eq!(clamped, vec![3, 3, 6]);
+    }
+
+    #[test]
+    fn encode_preview_cropped_rotates_before_cropping() {
+        // 4x4 RGB image: top-left 2x2 green, bottom-right 2x2 magenta, rest black.
+        let mut rgb = vec![0_u8; 4 * 4 * 3];
+        for y in 0..2 {
+            for x in 0..2 {
+                let idx = (y * 4 + x) * 3;
+                rgb[idx] = 0;
+                rgb[idx + 1] = 255;
+                rgb[idx + 2] = 0;
+            }
+        }
+        for y in 2..4 {
+            for x in 2..4 {
+                let idx = (y * 4 + x) * 3;
+                rgb[idx] = 255;
+                rgb[idx + 1] = 0;
+                rgb[idx + 2] = 255;
+            }
+        }
+        let mode = Mode {
+            index: 0,
+            width: 4,
+            height: 4,
+            fps_num: 30_000,
+            fps_den: 1000,
+            format: PixelFormat::Rgb8,
+        };
+        let roi = CropRoi {
+            x: 0.0,
+            y: 0.0,
+            w: 0.5,
+            h: 0.5,
+        };
+        let (jpeg, pw, ph, fw, fh) = encode_preview_cropped(&rgb, mode, true, Some(roi)).unwrap();
+        assert_eq!((pw, ph, fw, fh), (2, 2, 2, 2));
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+
+        let (full_jpeg, fpw, fph, ffw, ffh) =
+            encode_full_preview_cropped(&rgb, mode, true, Some(roi)).unwrap();
+        assert_eq!((fpw, fph, ffw, ffh), (2, 2, 2, 2));
+        assert!(full_jpeg.starts_with(&[0xFF, 0xD8]));
+
+        // Rotated 180° puts bottom-right magenta 2x2 at top-left, untouched by 4:2:0 subsampling.
+        let decoded = turbojpeg::decompress(&full_jpeg, turbojpeg::PixelFormat::RGB).unwrap();
+        assert!(decoded.pixels[0] > 200 && decoded.pixels[1] < 50 && decoded.pixels[2] > 200);
     }
 }

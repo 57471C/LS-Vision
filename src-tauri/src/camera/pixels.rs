@@ -1,4 +1,4 @@
-use super::{JPEG_QUALITY, Mode, PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH, PixelFormat};
+use super::{CropRoi, JPEG_QUALITY, Mode, PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH, PixelFormat};
 
 fn copy_rgb8(bytes: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     let need = (width as usize)
@@ -311,7 +311,95 @@ pub(super) fn scale_nv12(
     Ok(out)
 }
 
-fn scale_rgb(
+pub(super) fn crop_bounds(width: u32, height: u32, roi: CropRoi) -> (u32, u32, u32, u32) {
+    let fw = f64::from(width);
+    let fh = f64::from(height);
+    let x1 = ((roi.x * fw).floor() as i64).clamp(0, i64::from(width) - 1) as u32;
+    let y1 = ((roi.y * fh).floor() as i64).clamp(0, i64::from(height) - 1) as u32;
+    let x2 = (((roi.x + roi.w) * fw).ceil() as i64).clamp(i64::from(x1) + 1, i64::from(width)) as u32;
+    let y2 = (((roi.y + roi.h) * fh).ceil() as i64).clamp(i64::from(y1) + 1, i64::from(height)) as u32;
+    (x1, y1, x2 - x1, y2 - y1)
+}
+
+pub(super) fn crop_rgb(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    roi: CropRoi,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    if width == 0 || height == 0 {
+        return Err("Could not crop the camera frame.".to_string());
+    }
+    let need = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| "Could not crop the camera frame.".to_string())?;
+    if rgb.len() < need {
+        return Err("Could not crop the camera frame.".to_string());
+    }
+    let (x1, y1, cw, ch) = crop_bounds(width, height, roi);
+    if cw == width && ch == height && x1 == 0 && y1 == 0 {
+        return Ok((rgb[..need].to_vec(), width, height));
+    }
+    let src_stride = (width as usize) * 3;
+    let dst_stride = (cw as usize) * 3;
+    let row_offset = (x1 as usize) * 3;
+    let mut out = Vec::with_capacity(dst_stride.saturating_mul(ch as usize));
+    for row in y1..(y1 + ch) {
+        let start = (row as usize) * src_stride + row_offset;
+        out.extend_from_slice(&rgb[start..start + dst_stride]);
+    }
+    Ok((out, cw, ch))
+}
+
+pub(super) fn encode_preview_cropped(
+    bytes: &[u8],
+    mode: Mode,
+    rotate_180: bool,
+    crop: Option<CropRoi>,
+) -> Result<(Vec<u8>, u32, u32, u32, u32), String> {
+    let Some(roi) = crop else {
+        let (jpeg, pw, ph) = encode_preview_oriented(bytes, mode, rotate_180)?;
+        return Ok((jpeg, pw, ph, mode.width, mode.height));
+    };
+    let (mut rgb, width, height) = rgb_frame(bytes, mode)?;
+    if rotate_180 {
+        rotate_rgb_180(&mut rgb);
+    }
+    let (cropped, cw, ch) = crop_rgb(&rgb, width, height, roi)?;
+    let (preview_width, preview_height) = preview_size(cw, ch);
+    if preview_width == cw && preview_height == ch {
+        return Ok((compress_rgb(&cropped, cw, ch)?, cw, ch, cw, ch));
+    }
+    let scaled = scale_rgb(&cropped, cw, ch, preview_width, preview_height)?;
+    Ok((
+        compress_rgb(&scaled, preview_width, preview_height)?,
+        preview_width,
+        preview_height,
+        cw,
+        ch,
+    ))
+}
+
+pub(super) fn encode_full_preview_cropped(
+    bytes: &[u8],
+    mode: Mode,
+    rotate_180: bool,
+    crop: Option<CropRoi>,
+) -> Result<(Vec<u8>, u32, u32, u32, u32), String> {
+    let Some(roi) = crop else {
+        let (jpeg, w, h) = encode_full_preview_oriented(bytes, mode, rotate_180)?;
+        return Ok((jpeg, w, h, w, h));
+    };
+    let (mut rgb, width, height) = rgb_frame(bytes, mode)?;
+    if rotate_180 {
+        rotate_rgb_180(&mut rgb);
+    }
+    let (cropped, cw, ch) = crop_rgb(&rgb, width, height, roi)?;
+    Ok((compress_rgb(&cropped, cw, ch)?, cw, ch, cw, ch))
+}
+
+pub(super) fn scale_rgb(
     bytes: &[u8],
     src_width: u32,
     src_height: u32,

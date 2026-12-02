@@ -145,6 +145,7 @@ export function scaleFromLength(
 	pixels: number,
 	width: number,
 	height: number,
+	cropW = 1,
 ): CameraScale | null {
 	if (
 		!Number.isFinite(millimetres) ||
@@ -159,6 +160,9 @@ export function scaleFromLength(
 	const mmPerPx = millimetres / pixels;
 	if (!Number.isFinite(mmPerPx) || mmPerPx <= 0 || mmPerPx > MAX_MM_PER_PX)
 		return null;
+	if (Number.isFinite(cropW) && cropW > 0 && cropW < 1) {
+		return { mmPerPx, width, height, cropW };
+	}
 	return { mmPerPx, width, height };
 }
 
@@ -166,11 +170,24 @@ export function scaleFromLength(
 export function effectiveMmPerPx(
 	scale: CameraScale,
 	imageWidth: number,
+	activeCropW = 1,
 ): number | null {
 	if (!Number.isFinite(imageWidth) || imageWidth < 1) return null;
 	if (!Number.isFinite(scale.mmPerPx) || scale.mmPerPx <= 0) return null;
 	if (!Number.isFinite(scale.width) || scale.width < 1) return null;
-	const next = scale.mmPerPx * (scale.width / imageWidth);
+	const scaleCropW =
+		typeof scale.cropW === "number" &&
+		Number.isFinite(scale.cropW) &&
+		scale.cropW > 0 &&
+		scale.cropW <= 1
+			? scale.cropW
+			: 1;
+	const targetCropW =
+		Number.isFinite(activeCropW) && activeCropW > 0 && activeCropW <= 1
+			? activeCropW
+			: 1;
+	const next =
+		scale.mmPerPx * (scale.width / imageWidth) * (targetCropW / scaleCropW);
 	if (!Number.isFinite(next) || next <= 0) return null;
 	return next;
 }
@@ -179,9 +196,10 @@ export function lengthMm(
 	pixels: number,
 	imageWidth: number,
 	scale: CameraScale,
+	activeCropW = 1,
 ): number | null {
 	if (!Number.isFinite(pixels) || pixels < 0) return null;
-	const mmPerPx = effectiveMmPerPx(scale, imageWidth);
+	const mmPerPx = effectiveMmPerPx(scale, imageWidth, activeCropW);
 	if (mmPerPx === null) return null;
 	return pixels * mmPerPx;
 }
@@ -205,10 +223,15 @@ export function formatMmPerPx(mmPerPx: number): string {
 	return `${pxPerMm.toFixed(2)} px/mm`;
 }
 
-export function formatScale(scale: CameraScale, imageWidth: number): string {
+export function formatScale(
+	scale: CameraScale,
+	imageWidth: number,
+	activeCropW = 1,
+): string {
 	const mmPerPx = effectiveMmPerPx(
 		scale,
 		imageWidth > 0 ? imageWidth : scale.width,
+		activeCropW,
 	);
 	if (mmPerPx === null) return "";
 	return `Scale ${formatMmPerPx(mmPerPx)}`;
@@ -224,11 +247,12 @@ export function formatPxMm(
 	pixels: number,
 	imageWidth: number,
 	scale: CameraScale | null,
+	activeCropW = 1,
 ): string {
 	if (!Number.isFinite(pixels)) return "";
 	const px = formatPixels(Math.max(0, pixels));
 	if (!scale) return px;
-	const mm = lengthMm(Math.max(0, pixels), imageWidth, scale);
+	const mm = lengthMm(Math.max(0, pixels), imageWidth, scale, activeCropW);
 	if (mm === null) return px;
 	return `${px} · ${formatLengthMm(mm)}`;
 }
@@ -237,6 +261,7 @@ export function measureReadout(
 	pixels: number,
 	imageWidth: number,
 	scale: CameraScale | null,
+	activeCropW = 1,
 ): MeasureReadout {
 	const px = formatPixels(pixels);
 	if (!scale) {
@@ -246,7 +271,7 @@ export function measureReadout(
 			message: "No scale set for this camera.",
 		};
 	}
-	const mm = lengthMm(pixels, imageWidth, scale);
+	const mm = lengthMm(pixels, imageWidth, scale, activeCropW);
 	if (mm === null) {
 		return {
 			pixels: px,

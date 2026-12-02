@@ -4,6 +4,7 @@
 import {
 	assignActiveCamera,
 	readCameraScale,
+	readCropRoi,
 	readUvcSettings,
 	retainCameraSettings,
 	settingsForCamera,
@@ -337,6 +338,35 @@ check(
 		scale4 !== null &&
 		Math.abs(lineLength(line1) - lineLength(line4)) < 1e-9 &&
 		Math.abs(scale1.mmPerPx - scale4.mmPerPx) < 1e-12,
+);
+
+const validCroi = readCropRoi({ x: 0.1, y: 0.2, w: 0.5, h: 0.6 });
+const invalidCroi = readCropRoi({ x: 0.7, y: 0.1, w: 0.5, h: 0.5 });
+check(
+	"readCropRoi validates bounds and rejects overflow",
+	validCroi !== null &&
+		validCroi.w === 0.5 &&
+		invalidCroi === null &&
+		readCropRoi(null) === null,
+);
+
+const croppedScale = scaleFromLength(50, 500, 960, 540, 0.5);
+const uncroppedFromCropped = croppedScale
+	? effectiveMmPerPx(croppedScale, 1920, 1)
+	: null;
+const croppedFromUncropped = effectiveMmPerPx(
+	{ mmPerPx: 0.1, width: 1920, height: 1080 },
+	960,
+	0.5,
+);
+check(
+	"scaleFromLength and effectiveMmPerPx stay consistent across cROI changes",
+	croppedScale !== null &&
+		croppedScale.cropW === 0.5 &&
+		uncroppedFromCropped !== null &&
+		Math.abs(uncroppedFromCropped - 0.1) < 1e-9 &&
+		croppedFromUncropped !== null &&
+		Math.abs(croppedFromUncropped - 0.1) < 1e-9,
 );
 
 if (failed > 0) {

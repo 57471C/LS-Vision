@@ -155,6 +155,7 @@ pub(crate) struct ExpectedSize {
 struct CameraScale {
     mm_per_px: f64,
     width: f64,
+    crop_w: f64,
 }
 
 pub(crate) fn settings_from(document: Option<&Value>) -> MetrologySettings {
@@ -366,7 +367,16 @@ fn read_scale(value: Option<&Value>) -> Option<CameraScale> {
     if !(height.is_finite() && (1.0..=20000.0).contains(&height)) {
         return None;
     }
-    Some(CameraScale { mm_per_px, width })
+    let crop_w = map
+        .get("cropW")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value > 0.0 && *value <= 1.0)
+        .unwrap_or(1.0);
+    Some(CameraScale {
+        mm_per_px,
+        width,
+        crop_w,
+    })
 }
 
 fn scale_for(camera: &Map<String, Value>, index: i64) -> Option<CameraScale> {
@@ -392,7 +402,12 @@ fn mm_per_px(document: &Value, frame_width: u32) -> Option<f64> {
     let camera = document.get("camera")?.as_object()?;
     let index = camera.get("index").and_then(Value::as_i64).unwrap_or(0);
     let scale = scale_for(camera, index)?;
-    let mm = scale.mm_per_px * (scale.width / f64::from(frame_width));
+    let active_crop_w = document
+        .get("cropRoi")
+        .and_then(crate::camera::parse_crop_roi)
+        .map(|roi| roi.w)
+        .unwrap_or(1.0);
+    let mm = scale.mm_per_px * (scale.width / f64::from(frame_width)) * (active_crop_w / scale.crop_w);
     if mm.is_finite() && mm > 0.0 {
         Some(mm)
     } else {
@@ -3892,5 +3907,40 @@ mod tests {
             .expect("across_flats span");
         assert!(af_span.text.contains("13.0"));
         assert!(!af_span.text.contains('Ø'));
+    }
+
+    #[test]
+    fn mm_per_px_adjusts_for_active_crop_roi_and_calibrated_crop_w() {
+        // Scale calibrated on a 1920px full frame (cropW absent => 1.0): 0.1 mm/px.
+        // With a 50% width cropRoi, the cropped full-res frame is 960px wide -> still 0.1 mm/px!
+        let doc_uncropped_scale = json!({
+            "cropRoi": { "x": 0.25, "y": 0.25, "w": 0.5, "h": 0.5 },
+            "camera": {
+                "index": 0,
+                "byIndex": {
+                    "0": {
+                        "scale": { "mmPerPx": 0.1, "width": 1920, "height": 1080 }
+                    }
+                }
+            }
+        });
+        let cropped_mm = mm_per_px(&doc_uncropped_scale, 960).unwrap();
+        assert!((cropped_mm - 0.1).abs() < 1e-9, "{cropped_mm}");
+
+        // Scale calibrated while a 50% width cropRoi was active (width=960, cropW=0.5, mmPerPx=0.1).
+        // When cropRoi is cleared, full-res frame is 1920px wide -> still 0.1 mm/px!
+        let doc_cropped_scale = json!({
+            "cropRoi": null,
+            "camera": {
+                "index": 0,
+                "byIndex": {
+                    "0": {
+                        "scale": { "mmPerPx": 0.1, "width": 960, "height": 540, "cropW": 0.5 }
+                    }
+                }
+            }
+        });
+        let full_mm = mm_per_px(&doc_cropped_scale, 1920).unwrap();
+        assert!((full_mm - 0.1).abs() < 1e-9, "{full_mm}");
     }
 }

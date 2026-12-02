@@ -2,9 +2,30 @@ export type CameraScale = {
 	mmPerPx: number;
 	width: number;
 	height: number;
+	cropW?: number;
+};
+
+export type CropRoi = {
+	x: number;
+	y: number;
+	w: number;
+	h: number;
 };
 
 const MAX_MM_PER_PX = 1000;
+
+export function readCropRoi(value: unknown): CropRoi | null {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+	const row = value as Record<string, unknown>;
+	const x = Number(row.x);
+	const y = Number(row.y);
+	const w = Number(row.w);
+	const h = Number(row.h);
+	if (![x, y, w, h].every((part) => Number.isFinite(part))) return null;
+	if (x < 0 || y < 0 || w < 0.01 || h < 0.01 || w > 1 || h > 1) return null;
+	if (x + w > 1.0001 || y + h > 1.0001) return null;
+	return { x, y, w, h };
+}
 
 export function readCameraScale(value: unknown): CameraScale | null {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -17,6 +38,10 @@ export function readCameraScale(value: unknown): CameraScale | null {
 	}
 	if (!Number.isFinite(width) || width < 1 || width > 20000) return null;
 	if (!Number.isFinite(height) || height < 1 || height > 20000) return null;
+	const cropWRaw = Number(data.cropW);
+	if (Number.isFinite(cropWRaw) && cropWRaw > 0 && cropWRaw < 1) {
+		return { mmPerPx, width, height, cropW: cropWRaw };
+	}
 	return { mmPerPx, width, height };
 }
 
