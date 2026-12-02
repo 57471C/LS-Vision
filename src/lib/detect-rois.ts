@@ -62,19 +62,6 @@ export function parseDetectRois(
 	return slots;
 }
 
-// One saved region still zooms the preview. Two or more stay on the full frame.
-export function soleDetectRoi(
-	slots: readonly (DetectRoi | null)[],
-): DetectRoi | null {
-	let found: DetectRoi | null = null;
-	for (const roi of slots) {
-		if (!roi) continue;
-		if (found) return null;
-		found = roi;
-	}
-	return found;
-}
-
 export function detectSlotNumber(value: unknown): number | null {
 	const slot = typeof value === "number" ? value : Number.NaN;
 	if (!Number.isInteger(slot) || slot < 1 || slot > DETECT_SLOT_COUNT)
