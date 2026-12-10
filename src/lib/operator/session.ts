@@ -15,14 +15,11 @@ import {
 	readTwoPass,
 } from "$lib/catalog-match";
 import {
-	compactClearedSlot,
 	DETECT_SLOT_COUNT,
 	detectSlotNumber,
 	panelsForSlots,
 	parseDetectRoi,
 	parseDetectRois,
-	reindexSlotResults,
-	withAllSlotsDisabled,
 	withSlotEnabled,
 } from "$lib/detect-rois";
 import {
@@ -640,6 +637,7 @@ function attachSession(
 				image: image?.trim() ? image : null,
 				captureReferences,
 				activeBomIcs: activeBomIcs(),
+				ignoreDetectRois: !op.admin && op.fullFrameMode,
 			});
 		}
 		return {
@@ -1713,6 +1711,9 @@ function attachSession(
 			slots.length === DETECT_SLOT_COUNT ? slots : parseDetectRois(slots, null);
 		op.detectRois = next;
 		op.detectRoi = next[0];
+		if (!next.some((roi) => roi !== null)) {
+			op.fullFrameMode = false;
+		}
 	}
 
 	async function loadCamera() {
@@ -1785,7 +1786,9 @@ function attachSession(
 
 	function readAdminFlag() {
 		op.admin = sessionStorage.getItem(ADMIN_FLAG) === "1";
-		if (!op.admin) {
+		if (op.admin) {
+			op.fullFrameMode = false;
+		} else {
 			op.modelMenuOpen = false;
 			op.consoleOpen = false;
 			stopLiveDemo(true);
@@ -2159,10 +2162,9 @@ function attachSession(
 			const next = roi
 				? { ...roundRoi(roi), enabled: previous?.enabled ?? true }
 				: null;
-			const stored =
-				next === null
-					? compactClearedSlot(slots, slot)
-					: slots.map((item, index) => (index === slot - 1 ? next : item));
+			const stored = slots.map((item, index) =>
+				index === slot - 1 ? next : item,
+			);
 			config.detectRois = stored;
 			config.detectRoi = stored[0];
 			await invoke("save_local_config", { config });
@@ -2211,17 +2213,23 @@ function attachSession(
 		const index = slot - 1;
 		const roi = op.detectRois[index];
 		if (!roi) return;
+		if (op.fullFrameMode) {
+			op.fullFrameMode = false;
+			return;
+		}
 		const stored = withSlotEnabled(op.detectRois, slot, !roi.enabled);
 		applyDetectRois(stored);
 		queueDetectRoiWrite(stored);
 	}
 
-	function disableAllDetectSlots() {
+	function toggleFullFrameMode() {
 		if (op.admin) return;
-		if (!op.detectRois.some((roi) => roi?.enabled)) return;
-		const stored = withAllSlotsDisabled(op.detectRois);
-		applyDetectRois(stored);
-		queueDetectRoiWrite(stored);
+		if (op.fullFrameMode) {
+			op.fullFrameMode = false;
+			return;
+		}
+		if (!op.detectRois.some((roi) => roi !== null)) return;
+		op.fullFrameMode = true;
 	}
 
 	async function loadBarcodeRoi() {
@@ -2300,13 +2308,15 @@ function attachSession(
 			if (!op.detectRois.some((roi) => roi !== null)) op.detections = [];
 			return;
 		}
-		const remaining = reindexSlotResults(op.slotResults, clearedSlot);
+		const remaining = op.slotResults.filter(
+			(panel) => panel.slot !== clearedSlot,
+		);
 		if (remaining.length === 0) {
 			op.slotResults = [];
 			op.detections = [];
 			return;
 		}
-		if (remaining.length === 1) {
+		if (remaining.length === 1 && remaining[0].slot === 1) {
 			op.slotResults = [];
 			op.detections = remaining[0].detections;
 			return;
@@ -2436,10 +2446,15 @@ function attachSession(
 		if (typingTarget(event.target)) return;
 		if (event.key === "`") {
 			event.preventDefault();
-			disableAllDetectSlots();
+			toggleFullFrameMode();
 			return;
 		}
 		if (event.key < "1" || event.key > "6") return;
+		if (op.fullFrameMode) {
+			event.preventDefault();
+			op.fullFrameMode = false;
+			return;
+		}
 		const slot = Number(event.key);
 		if (!op.detectRois[slot - 1]) return;
 		event.preventDefault();
