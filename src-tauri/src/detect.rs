@@ -15,6 +15,7 @@
 //! TurboJPEG so the pixels match `cv2.imdecode`. The resize matches the OpenCV
 //! 8-bit `INTER_LINEAR` path.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -2042,6 +2043,23 @@ fn resolve_sam_segments(
     out
 }
 
+fn build_slot_bom_ics(
+    slot_bom_ics: Option<HashMap<String, Vec<String>>>,
+) -> HashMap<i32, Option<HashSet<String>>> {
+    let mut map = HashMap::new();
+    let Some(entries) = slot_bom_ics else {
+        return map;
+    };
+    for (key, ics) in entries {
+        if let Ok(slot) = key.trim().parse::<i32>()
+            && (1..=6).contains(&slot)
+        {
+            map.insert(slot, crate::catalog::bom_ic_set(Some(ics)));
+        }
+    }
+    map
+}
+
 fn detect_pixels(
     rgb: &[u8],
     width: u32,
@@ -2049,6 +2067,7 @@ fn detect_pixels(
     capture_references: bool,
     hold_references: bool,
     active_bom_ics: Option<Vec<String>>,
+    slot_bom_ics: Option<HashMap<String, Vec<String>>>,
     confidence_override: Option<f32>,
     dino_feedback: bool,
     sam_outlines: bool,
@@ -2077,7 +2096,8 @@ fn detect_pixels(
         .unwrap_or(DEFAULT_MATCH_THRESHOLD);
     let plan = resolve_detect_plan(document.as_ref(), ignore_detect_rois);
     let include_candidates = document.as_ref().is_some_and(catalog_debug);
-    let bom_ics = crate::catalog::bom_ic_set(active_bom_ics);
+    let default_bom_ics = crate::catalog::bom_ic_set(active_bom_ics);
+    let per_slot_bom_ics = build_slot_bom_ics(slot_bom_ics);
     let metrology_settings = crate::metrology::settings_from(document.as_ref());
     let sam_ready = crate::sam::is_loaded();
     let (want_visual_sam, want_metrology_sam) = sam_flags(
@@ -2121,7 +2141,7 @@ fn detect_pixels(
                         width,
                         height,
                         &mut found.detections,
-                        bom_ics.as_ref(),
+                        default_bom_ics.as_ref(),
                         cutoff,
                         include_candidates,
                         feedback_n,
@@ -2185,12 +2205,16 @@ fn detect_pixels(
                     cutoff,
                 );
                 let feedback_n = feedback_count(dino_feedback, found.kind, document.as_ref());
+                let slot_bom = match per_slot_bom_ics.get(&slot) {
+                    Some(custom) => custom.as_ref(),
+                    None => default_bom_ics.as_ref(),
+                };
                 let catalog = attach_catalog(
                     rgb,
                     width,
                     height,
                     &mut found.detections,
-                    bom_ics.as_ref(),
+                    slot_bom,
                     cutoff,
                     include_candidates,
                     feedback_n,
@@ -2408,6 +2432,7 @@ fn detect_raw(
     capture_references: bool,
     hold_references: bool,
     active_bom_ics: Option<Vec<String>>,
+    slot_bom_ics: Option<HashMap<String, Vec<String>>>,
     confidence_override: Option<f32>,
     dino_feedback: bool,
     sam_outlines: bool,
@@ -2427,6 +2452,7 @@ fn detect_raw(
         capture_references,
         hold_references,
         active_bom_ics,
+        slot_bom_ics,
         confidence_override,
         dino_feedback,
         sam_outlines,
@@ -2439,6 +2465,7 @@ fn detect_encoded(
     capture_references: bool,
     hold_references: bool,
     active_bom_ics: Option<Vec<String>>,
+    slot_bom_ics: Option<HashMap<String, Vec<String>>>,
     confidence_override: Option<f32>,
     dino_feedback: bool,
     sam_outlines: bool,
@@ -2459,6 +2486,7 @@ fn detect_encoded(
         capture_references,
         hold_references,
         active_bom_ics,
+        slot_bom_ics,
         confidence_override,
         dino_feedback,
         sam_outlines,
@@ -2473,6 +2501,7 @@ pub async fn detect_image(
     capture_references: Option<bool>,
     hold_references: Option<bool>,
     active_bom_ics: Option<Vec<String>>,
+    slot_bom_ics: Option<HashMap<String, Vec<String>>>,
     confidence: Option<f64>,
     dino_feedback: Option<bool>,
     sam_outlines: Option<bool>,
@@ -2509,6 +2538,7 @@ pub async fn detect_image(
                 capture_references,
                 hold_references,
                 active_bom_ics,
+                slot_bom_ics,
                 confidence,
                 dino_feedback,
                 sam_outlines,
@@ -2528,6 +2558,7 @@ pub async fn detect_image(
             capture_references,
             hold_references,
             active_bom_ics,
+            slot_bom_ics,
             confidence,
             dino_feedback,
             sam_outlines,
@@ -4167,5 +4198,19 @@ mod tests {
         metrology.enabled = true;
         assert_eq!(sam_flags(true, &metrology, false, true), (false, false));
         assert_eq!(sam_flags(false, &metrology, false, true), (false, false));
+    }
+
+    #[test]
+    fn build_slot_bom_ics_parses_valid_slots_and_empty_lists() {
+        let mut raw = HashMap::new();
+        raw.insert("1".to_string(), vec!["IC-A".to_string(), " ".to_string()]);
+        raw.insert("2".to_string(), Vec::new());
+        raw.insert("0".to_string(), vec!["IC-BAD".to_string()]);
+        raw.insert("7".to_string(), vec!["IC-BAD".to_string()]);
+        let parsed = build_slot_bom_ics(Some(raw));
+        assert!(parsed.get(&1).and_then(|s| s.as_ref()).is_some_and(|s| s.contains("IC-A")));
+        assert_eq!(parsed.get(&2), Some(&None));
+        assert!(!parsed.contains_key(&0));
+        assert!(!parsed.contains_key(&7));
     }
 }

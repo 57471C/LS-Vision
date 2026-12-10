@@ -148,7 +148,9 @@ function cameraChanged(event: Event) {
 				type="button"
 				class="inline-flex min-h-11 items-center border border-neutral-600 bg-neutral-800 px-4 text-sm font-semibold text-neutral-100 disabled:text-neutral-500"
 				on:click={clearBarcodeRoi}
-				disabled={$operator.savingBarcodeRoi || !$operator.barcodeRoi}
+				disabled={$operator.savingBarcodeRoi ||
+					$operator.detectSlot < 1 ||
+					!$operator.barcodeRois[$operator.detectSlot - 1]}
 			>
 				Clear barcode ROI
 			</button>

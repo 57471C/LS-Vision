@@ -25,19 +25,19 @@ const NO_CODE: &str = "No code detected";
 const BARCODE_SETUP_DEBUG: bool = false;
 
 #[tauri::command]
-pub fn decode_barcode(state: tauri::State<FrameState>) -> Result<Value, String> {
+pub fn decode_barcode(state: tauri::State<FrameState>, slot: Option<u32>) -> Result<Value, String> {
     let frame = {
         let guard = state.latest.lock().unwrap_or_else(|err| err.into_inner());
         guard.clone()
     };
-    decode_latest(frame.as_ref())
+    decode_latest(frame.as_ref(), slot.unwrap_or(1))
 }
 
-fn decode_latest(frame: Option<&RawFrame>) -> Result<Value, String> {
+fn decode_latest(frame: Option<&RawFrame>, slot: u32) -> Result<Value, String> {
     let Some(frame) = frame else {
         return Ok(idle());
     };
-    let roi = configured_barcode_box(frame.width, frame.height);
+    let roi = configured_barcode_box_for_slot(slot, frame.width, frame.height);
     decode_frame(frame, roi)
 }
 
@@ -121,10 +121,7 @@ fn pixel_barcode_roi(
     Some((x0, y0, cropped_w, cropped_h))
 }
 
-fn configured_barcode_box(width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
-    let root = local_config::project_root().ok()?;
-    let document = local_config::load_document(&root).ok()?;
-    let roi = document.get("barcodeRoi")?;
+fn parse_roi_value(roi: &Value, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
     if roi.is_null() {
         return None;
     }
@@ -134,6 +131,48 @@ fn configured_barcode_box(width: u32, height: u32) -> Option<(u32, u32, u32, u32
     let w = object.get("width")?.as_f64()?;
     let h = object.get("height")?.as_f64()?;
     pixel_barcode_roi(x, y, w, h, width, height)
+}
+
+fn barcode_roi_from_document(
+    document: &Value,
+    slot: u32,
+    width: u32,
+    height: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if !(1..=6).contains(&slot) {
+        return None;
+    }
+    if let Some(list) = document.get("barcodeRois").and_then(Value::as_array) {
+        if let Some(entry) = list.get((slot - 1) as usize)
+            && let Some(parsed) = parse_roi_value(entry, width, height)
+        {
+            return Some(parsed);
+        }
+        if slot > 1
+            && let Some(first) = list.first()
+        {
+            return parse_roi_value(first, width, height);
+        }
+        return None;
+    }
+    document
+        .get("barcodeRoi")
+        .and_then(|roi| parse_roi_value(roi, width, height))
+}
+
+fn configured_barcode_box_for_slot(
+    slot: u32,
+    width: u32,
+    height: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let root = local_config::project_root().ok()?;
+    let document = local_config::load_document(&root).ok()?;
+    barcode_roi_from_document(&document, slot, width, height)
+}
+
+#[cfg(test)]
+fn configured_barcode_box(width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+    configured_barcode_box_for_slot(1, width, height)
 }
 
 #[cfg(test)]
@@ -427,9 +466,57 @@ mod tests {
 
     #[test]
     fn a_missing_frame_is_idle() {
-        let value = decode_latest(None).unwrap();
+        let value = decode_latest(None, 1).unwrap();
         assert_eq!(value["status"], "idle");
         assert_eq!(value["message"], NO_CODE);
+    }
+
+    #[test]
+    fn per_slot_barcode_rois_resolve_and_fall_back_to_slot_1() {
+        let doc = json!({
+            "barcodeRoi": { "x": 0.9, "y": 0.9, "width": 0.1, "height": 0.1 },
+            "barcodeRois": [
+                { "x": 0.1, "y": 0.1, "width": 0.2, "height": 0.2 },
+                null,
+                { "x": 0.5, "y": 0.5, "width": 0.2, "height": 0.2 },
+                null,
+                null,
+                null
+            ]
+        });
+        assert_eq!(
+            barcode_roi_from_document(&doc, 1, 1000, 1000),
+            Some((100, 100, 200, 200))
+        );
+        assert_eq!(
+            barcode_roi_from_document(&doc, 2, 1000, 1000),
+            Some((100, 100, 200, 200))
+        );
+        assert_eq!(
+            barcode_roi_from_document(&doc, 3, 1000, 1000),
+            Some((500, 500, 200, 200))
+        );
+        assert_eq!(barcode_roi_from_document(&doc, 0, 1000, 1000), None);
+        assert_eq!(barcode_roi_from_document(&doc, 7, 1000, 1000), None);
+
+        let legacy = json!({
+            "barcodeRoi": { "x": 0.2, "y": 0.3, "width": 0.4, "height": 0.1 }
+        });
+        assert_eq!(
+            barcode_roi_from_document(&legacy, 1, 1000, 1000),
+            Some((200, 300, 400, 100))
+        );
+        assert_eq!(
+            barcode_roi_from_document(&legacy, 4, 1000, 1000),
+            Some((200, 300, 400, 100))
+        );
+
+        let cleared = json!({
+            "barcodeRoi": { "x": 0.2, "y": 0.3, "width": 0.4, "height": 0.1 },
+            "barcodeRois": [null, null, null, null, null, null]
+        });
+        assert_eq!(barcode_roi_from_document(&cleared, 1, 1000, 1000), None);
+        assert_eq!(barcode_roi_from_document(&cleared, 2, 1000, 1000), None);
     }
 
     #[test]

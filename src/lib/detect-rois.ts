@@ -1,5 +1,5 @@
 // Up to six part-detection regions. Each value is a fraction of the frame.
-// Barcode ROI is a separate single region and is not stored here.
+// Barcode ROIs live separately in `src/lib/barcode-rois.ts`.
 
 export type DetectRoi = {
 	x: number;
@@ -104,11 +104,13 @@ export function visibleDetectSlots(
 	return visible;
 }
 
-export function panelsForSlots<T extends { detections: readonly unknown[] }>(
-	slots: readonly T[],
-	bomLoaded: boolean,
-): T[] {
-	return slots.filter((slot) => slot.detections.length > 0 || bomLoaded);
+export function panelsForSlots<
+	T extends { detections: readonly unknown[]; view?: unknown },
+>(slots: readonly T[], bomLoaded: boolean): T[] {
+	return slots.filter(
+		(slot) =>
+			slot.detections.length > 0 || bomLoaded || slot.view !== undefined,
+	);
 }
 
 // One slot keeps the detection list as it is. Two or more slots are drawn

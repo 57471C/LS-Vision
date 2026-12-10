@@ -61,9 +61,32 @@ function matchSummary(parts: Part[], items: Detection[]): string {
 	return `${matched} of ${parts.length} BoM ${lines} match`;
 }
 
+function panelBom(
+	panel: SlotDetections,
+	fallback: BomView | null,
+): BomView | null {
+	return panel.bom !== undefined ? panel.bom : fallback;
+}
+
+function panelView(
+	panel: SlotDetections,
+	fallback: InspectView | null,
+): InspectView | null {
+	return panel.view ?? fallback;
+}
+
 $: counts = detectionCounts($operator.detections);
 $: bomLoaded = isLoadedBom($operator.result, $operator.bom);
-$: visibleSlots = panelsForSlots($operator.slotResults, bomLoaded);
+$: visibleSlots = panelsForSlots(
+	$operator.slotResults,
+	bomLoaded ||
+		$operator.slotResults.some((slot) =>
+			isLoadedBom(
+				panelView(slot, $operator.result),
+				panelBom(slot, $operator.bom),
+			),
+		),
+);
 $: splitSlots =
 	visibleSlots.length > 0 &&
 	($operator.slotResults.length > 1 ||
@@ -85,8 +108,10 @@ $: verdict = $operator.result
 	: "fail";
 
 function slotVerdict(panel: SlotDetections): "pass" | "fail" | "incomplete" {
-	const view = $operator.result;
+	const view = panelView(panel, $operator.result);
 	if (!view) return "fail";
+	const bom = panelBom(panel, $operator.bom);
+	const slotBomLoaded = isLoadedBom(view, bom);
 	const slotCounts = detectionCounts(panel.detections);
 	const failed =
 		$operator.detectState === "done" &&
@@ -94,7 +119,7 @@ function slotVerdict(panel: SlotDetections): "pass" | "fail" | "incomplete" {
 		panel.detections.length === 0;
 	return inspectionVerdict({
 		status: view.status,
-		bomLoaded,
+		bomLoaded: slotBomLoaded,
 		detectState: $operator.detectState,
 		detectFailed: failed,
 		parts: view.parts ?? [],
@@ -261,6 +286,9 @@ function slotVerdict(panel: SlotDetections): "pass" | "fail" | "incomplete" {
 	{:else if $operator.result}
 		<div class="result-scroll flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
 			{#each visibleSlots as panel, panelIndex (panel.slot)}
+				{@const slotView = panelView(panel, $operator.result)}
+				{@const slotBom = panelBom(panel, $operator.bom)}
+				{@const slotBomLoaded = isLoadedBom(slotView, slotBom)}
 				{@const slotCounts = detectionCounts(panel.detections)}
 				{@const slotFailed =
 					$operator.detectState === "done" &&
@@ -268,7 +296,7 @@ function slotVerdict(panel: SlotDetections): "pass" | "fail" | "incomplete" {
 					panel.detections.length === 0}
 				{@const slotBanner = slotVerdict(panel)}
 				{@const showSeen =
-					$operator.detectState !== "idle" && bomLoaded && !slotFailed}
+					$operator.detectState !== "idle" && slotBomLoaded && !slotFailed}
 				<section class="flex flex-col gap-3 border border-neutral-800 bg-neutral-950 p-3">
 					<h3 class="text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
 						Slot {panel.slot}
@@ -283,12 +311,12 @@ function slotVerdict(panel: SlotDetections): "pass" | "fail" | "incomplete" {
 					>
 						{slotBanner}
 					</p>
-					{#if $operator.result.kitCode}
-						<p class="font-mono text-2xl font-semibold tracking-tight">{$operator.result.kitCode}</p>
+					{#if slotView?.kitCode}
+						<p class="font-mono text-2xl font-semibold tracking-tight">{slotView.kitCode}</p>
 					{/if}
-					{#if $operator.result.jobCard}
+					{#if slotView?.jobCard}
 						<p class="font-mono text-xl font-semibold tracking-tight text-neutral-100">
-							<span class="mr-2 text-[11px] font-semibold uppercase tracking-widest text-neutral-500">Job card</span>{$operator.result.jobCard}
+							<span class="mr-2 text-[11px] font-semibold uppercase tracking-widest text-neutral-500">Job card</span>{slotView.jobCard}
 						</p>
 					{/if}
 					{#if panelIndex === 0 && $operator.testMode && bomLoaded}
@@ -316,13 +344,13 @@ function slotVerdict(panel: SlotDetections): "pass" | "fail" | "incomplete" {
 					part when its match is above the saved threshold.
 						</p>
 					{/if}
-					{#if $operator.result.des}
-						<p class="text-base text-neutral-300">{$operator.result.des}</p>
+					{#if slotView?.des}
+						<p class="text-base text-neutral-300">{slotView.des}</p>
 					{/if}
-					{#if !hideBenchNote($operator.result.message)}
-						<p class="text-base text-neutral-200">{$operator.result.message}</p>
+					{#if !hideBenchNote(slotView?.message)}
+						<p class="text-base text-neutral-200">{slotView?.message}</p>
 					{/if}
-					{#if $operator.result.parts?.length}
+					{#if slotView?.parts?.length}
 						<table class="w-full border-collapse text-left text-sm">
 							<thead>
 								<tr class="border-b border-neutral-600 text-[11px] uppercase tracking-widest text-neutral-400">
@@ -336,7 +364,7 @@ function slotVerdict(panel: SlotDetections): "pass" | "fail" | "incomplete" {
 								</tr>
 							</thead>
 							<tbody>
-								{#each $operator.result.parts as part, i (i)}
+								{#each slotView.parts as part, i (i)}
 									{@const seen = slotCounts[part.ic] ?? 0}
 									{@const tally = lineTally(seen, part.qty)}
 									<tr class="border-b border-neutral-800">
@@ -371,7 +399,7 @@ function slotVerdict(panel: SlotDetections): "pass" | "fail" | "incomplete" {
 							</tbody>
 						</table>
 						{#if showSeen && $operator.detectState === "done"}
-							<p class="text-sm text-neutral-300">{matchSummary($operator.result.parts, panel.detections)}</p>
+							<p class="text-sm text-neutral-300">{matchSummary(slotView.parts, panel.detections)}</p>
 						{/if}
 					{/if}
 					{#if slotBanner === "incomplete" && $operator.detectState !== "running"}
@@ -383,13 +411,13 @@ function slotVerdict(panel: SlotDetections): "pass" | "fail" | "incomplete" {
 					{#if $operator.detectState === "done"}
 						{@const extras = partsOutsideBom(
 							panel.detections,
-							$operator.bom?.parts ?? null,
+							slotBom?.parts ?? null,
 							$operator.partDescriptions,
 						)}
 						{#if extras.length}
-							{@const showDes = !!$operator.bom && extras.some((row) => row.des)}
+							{@const showDes = !!slotBom && extras.some((row) => row.des)}
 							<h3 class="text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
-								{$operator.bom ? "Not in BoM" : "Detected parts"}
+								{slotBom ? "Not in BoM" : "Detected parts"}
 							</h3>
 							<table class="w-full border-collapse text-left text-sm">
 								<thead>
@@ -418,8 +446,8 @@ function slotVerdict(panel: SlotDetections): "pass" | "fail" | "incomplete" {
 					{#if $operator.detectMessage}
 						<p class="text-sm text-red-300">{$operator.detectMessage}</p>
 					{/if}
-					{#if !hideBenchNote($operator.result.info)}
-						<p class="text-sm text-neutral-400">{$operator.result.info}</p>
+					{#if !hideBenchNote(slotView?.info)}
+						<p class="text-sm text-neutral-400">{slotView?.info}</p>
 					{/if}
 				</section>
 			{/each}
