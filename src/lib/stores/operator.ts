@@ -102,6 +102,7 @@ export type OperatorState = {
 	admin: boolean;
 	detectRoi: DetectRoi | null;
 	detectRois: (DetectRoi | null)[];
+	fullFrameMode: boolean;
 	detectSlot: number;
 	slotResults: SlotDetections[];
 	barcodeRoi: BarcodeRoi | null;
@@ -161,6 +162,7 @@ export function initialOperator(): OperatorState {
 		admin: false,
 		detectRoi: null,
 		detectRois: emptyDetectRois(),
+		fullFrameMode: false,
 		detectSlot: 0,
 		slotResults: [],
 		barcodeRoi: null,

@@ -561,8 +561,12 @@ onMount(() => {
 	};
 });
 
-function slotSquareClass(roi: DetectRoi | null): string {
+function slotSquareClass(
+	roi: DetectRoi | null,
+	fullFrameMode: boolean,
+): string {
 	if (!roi) return "border-neutral-700 bg-neutral-800 text-neutral-500";
+	if (fullFrameMode) return "border-blue-400 bg-blue-600 text-white";
 	if (roi.enabled) return "border-green-400 bg-green-500 text-neutral-950";
 	return "border-red-500 bg-red-600 text-white";
 }
@@ -753,8 +757,8 @@ $: if (hoverStatus && hoverStatus !== loggedHover) {
 						{#if box}
 							<button
 								type="button"
-								class="inline-flex h-6 w-6 cursor-pointer items-center justify-center border text-[11px] font-semibold {slotSquareClass(box)}"
-								aria-pressed={box.enabled}
+								class="inline-flex h-6 w-6 cursor-pointer items-center justify-center border text-[11px] font-semibold {slotSquareClass(box, $operator.fullFrameMode)}"
+								aria-pressed={$operator.fullFrameMode ? false : box.enabled}
 								aria-label="Slot {slot}"
 								on:click={() => toggleDetectSlot(slot)}
 							>
@@ -822,7 +826,7 @@ $: if (hoverStatus && hoverStatus !== loggedHover) {
 					/>
 				{/if}
 				{#if ($operator.snapshot || $cameraFeedOn) && $operator.paneWidth > 0 && $operator.paneHeight > 0}
-					{@const slots = visibleDetectSlots($operator.detectRois, $operator.admin)}
+					{@const slots = $operator.fullFrameMode && !$operator.admin ? [] : visibleDetectSlots($operator.detectRois, $operator.admin)}
 					{#if slots.length > 0}
 						<svg
 							class="pointer-events-none absolute inset-0 z-10 h-full w-full"

@@ -72,25 +72,6 @@ export function detectSlotNumber(value: unknown): number | null {
 	return slot;
 }
 
-// Drop the cleared slot and pack every remaining region to the front.
-// The list stays six long. Saving a rectangle does not use this.
-export function compactClearedSlot(
-	slots: readonly (DetectRoi | null)[],
-	clearedSlot: number,
-): (DetectRoi | null)[] {
-	const next = emptyDetectRois();
-	let write = 0;
-	const count = Math.min(DETECT_SLOT_COUNT, slots.length);
-	for (let index = 0; index < count; index += 1) {
-		if (index === clearedSlot - 1) continue;
-		const roi = slots[index];
-		if (!roi) continue;
-		next[write] = roi;
-		write += 1;
-	}
-	return next;
-}
-
 // Flip one saved slot. A slot with no box is left unchanged.
 export function withSlotEnabled(
 	slots: readonly (DetectRoi | null)[],
@@ -121,18 +102,6 @@ export function visibleDetectSlots(
 		}
 	});
 	return visible;
-}
-
-// Remaining panels keep their order and take slots 1, 2, 3, ...
-export function reindexSlotResults<T extends { slot: number }>(
-	panels: readonly T[],
-	clearedSlot: number,
-): T[] {
-	return panels
-		.filter((panel) => panel.slot !== clearedSlot)
-		.slice()
-		.sort((a, b) => a.slot - b.slot)
-		.map((panel, index) => ({ ...panel, slot: index + 1 }));
 }
 
 export function panelsForSlots<T extends { detections: readonly unknown[] }>(

@@ -19,7 +19,6 @@ import {
 	settingsForCamera,
 } from "$lib/camera-settings";
 import {
-	compactClearedSlot,
 	DETECT_SLOT_COUNT,
 	DETECT_SLOT_NUMBERS,
 	type DetectRoi,
@@ -2090,14 +2089,13 @@ async function postRoi(next: DetectRoi | null) {
 		await enqueueRoi(async () => {
 			const current = await loadDocument();
 			const slots = parseDetectRois(current.detectRois, current.detectRoi);
-			const stored =
-				next === null
-					? compactClearedSlot(slots, index)
-					: slots.map((item, itemIndex) =>
-							itemIndex === index - 1
-								? { ...next, enabled: item?.enabled ?? true }
-								: item,
-						);
+			const stored = slots.map((item, itemIndex) =>
+				itemIndex === index - 1
+					? next === null
+						? null
+						: { ...next, enabled: item?.enabled ?? true }
+					: item,
+			);
 			current.detectRois = stored;
 			current.detectRoi = stored[0];
 			await storeDocument(current);

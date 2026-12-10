@@ -2,7 +2,6 @@
 // node scripts/detect-rois.test.ts
 
 import {
-	compactClearedSlot,
 	DETECT_SLOT_COUNT,
 	DETECT_SLOT_NUMBERS,
 	type DetectRoi,
@@ -75,10 +74,16 @@ check(
 const strokes = new Set(DETECT_SLOT_NUMBERS.map((slot) => slotColor(slot).stroke));
 check("six slot colors are distinct", strokes.size === 6);
 
-const compacted = compactClearedSlot(capped, 5);
+// Sparse slots keep their exact slot numbers (e.g. 1, 3, 4 stays 1, 3, 4).
+const sparse = parseDetectRois(
+	[roi(0.1), null, roi(0.3), roi(0.4), null, null],
+	null,
+);
 check(
-	"clearing slot 5 packs slot 6 into slot 5",
-	compacted.length === 6 && compacted[4]?.x === 0.6 && compacted[5] === null,
+	"sparse slots preserve 1, 3, 4 numbering",
+	visibleDetectSlots(sparse)
+		.map((entry) => entry.slot)
+		.join(",") === "1,3,4",
 );
 
 const toggledSixth = withSlotEnabled(capped, 6, false);
