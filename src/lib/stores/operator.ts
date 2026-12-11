@@ -1,5 +1,10 @@
 import { getContext, setContext } from "svelte";
 import { derived, type Readable, type Writable } from "svelte/store";
+import {
+	type BarcodeRoi,
+	emptyBarcodeRois,
+	visibleBarcodeSlots,
+} from "$lib/barcode-rois";
 import type { CatalogMatch, TwoPassMatch } from "$lib/catalog-match";
 import { type DetectRoi, emptyDetectRois } from "$lib/detect-rois";
 import type { MetrologyResult } from "$lib/metrology";
@@ -7,7 +12,7 @@ import type { ConsoleLine } from "$lib/operator/console";
 import type { LiveDemoBox } from "$lib/operator/live-tracker";
 import type { Residual } from "$lib/operator/residual";
 
-export type { DetectRoi, LiveDemoBox };
+export type { BarcodeRoi, DetectRoi, LiveDemoBox };
 
 export type Part = { ic: string; des: string; qty: number };
 
@@ -32,11 +37,10 @@ export type SnapshotView = {
 	detected?: boolean;
 };
 
-export type BarcodeRoi = {
-	x: number;
-	y: number;
-	width: number;
-	height: number;
+export type BarcodeOverlay = {
+	slot: number;
+	roi: BarcodeRoi;
+	trigger: boolean;
 };
 
 export type Detection = {
@@ -62,6 +66,8 @@ export type Detection = {
 export type SlotDetections = {
 	slot: number;
 	detections: Detection[];
+	view?: InspectView;
+	bom?: BomView | null;
 };
 
 export type BomView = {
@@ -106,6 +112,8 @@ export type OperatorState = {
 	detectSlot: number;
 	slotResults: SlotDetections[];
 	barcodeRoi: BarcodeRoi | null;
+	barcodeRois: (BarcodeRoi | null)[];
+	mixedKits: boolean;
 	draftMark: DraftMark | null;
 	drawing: boolean;
 	barcodeDrawing: boolean;
@@ -166,6 +174,8 @@ export function initialOperator(): OperatorState {
 		detectSlot: 0,
 		slotResults: [],
 		barcodeRoi: null,
+		barcodeRois: emptyBarcodeRois(),
+		mixedKits: false,
 		draftMark: null,
 		drawing: false,
 		barcodeDrawing: false,
@@ -278,7 +288,7 @@ export type OperatorStores = {
 	operator: Writable<OperatorState>;
 	camerasMissing: Readable<boolean>;
 	cameraFeedOn: Readable<boolean>;
-	barcodeOverlay: Readable<BarcodeRoi | null>;
+	barcodeOverlays: Readable<BarcodeOverlay[]>;
 } & OperatorSession;
 
 const OPERATOR = Symbol("ls-vision-operator");
@@ -296,12 +306,21 @@ export function createOperatorViews(operator: Writable<OperatorState>) {
 				state.cameraIndexes.includes(Number(state.cameraIndex))) ||
 			(state.cameraLookupFailed && !state.camerasReady),
 	);
-	const barcodeOverlay = derived(operator, (state) =>
-		state.barcodeScanDisabled
-			? null
-			: pixelBarcodeRoi(state.barcodeRoi, state.paneWidth, state.paneHeight),
-	);
-	return { camerasMissing, cameraFeedOn, barcodeOverlay };
+	const barcodeOverlays = derived(operator, (state) => {
+		if (state.barcodeScanDisabled) return [];
+		const overlays: BarcodeOverlay[] = [];
+		for (const entry of visibleBarcodeSlots(
+			state.barcodeRois,
+			state.detectRois,
+			{ admin: state.admin, fullFrameMode: state.fullFrameMode },
+		)) {
+			const box = pixelBarcodeRoi(entry.roi, state.paneWidth, state.paneHeight);
+			if (box)
+				overlays.push({ slot: entry.slot, roi: box, trigger: entry.trigger });
+		}
+		return overlays;
+	});
+	return { camerasMissing, cameraFeedOn, barcodeOverlays };
 }
 
 export function provideOperator(stores: OperatorStores): void {

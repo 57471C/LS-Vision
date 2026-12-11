@@ -7,6 +7,13 @@ import {
 } from "@zxing/library";
 import { tick } from "svelte";
 import { get, writable } from "svelte/store";
+import {
+	BARCODE_SLOT_COUNT,
+	barcodeRoiForSlot,
+	parseBarcodeRois,
+	roundBarcodeRoi,
+	validateBarcodeRoiForSlot,
+} from "$lib/barcode-rois";
 import { activateCamera, readDisplayFps } from "$lib/camera-settings";
 import {
 	inventoryCodesOutsideBom,
@@ -20,6 +27,7 @@ import {
 	panelsForSlots,
 	parseDetectRoi,
 	parseDetectRois,
+	visibleDetectSlots,
 	withSlotEnabled,
 } from "$lib/detect-rois";
 import {
@@ -40,6 +48,7 @@ import { detectionCounts, inspectionVerdict } from "$lib/operator/verdict";
 import { applyPartRules, parsePartRules } from "$lib/part-composition";
 import {
 	type BarcodeRoi,
+	type BomView,
 	createOperatorViews,
 	type Detection,
 	type DetectRoi,
@@ -116,6 +125,8 @@ function attachSession(
 	const ADMIN_FLAG = "ls-vision-settings-open";
 
 	let bomSourceReady: Promise<void> | null = null;
+	let slotViews: Record<number, { view: InspectView; bom: BomView | null }> =
+		{};
 	// Set when the saved camera is missing, so focus does not put that index back.
 	let skippedSavedIndex: number | null = null;
 	// Saves stay in order. A slower choice must not replace a newer one.
@@ -463,6 +474,7 @@ function attachSession(
 		cancelRoiDraw();
 		cancelBarcodeDraw();
 		detectGeneration += 1;
+		slotViews = {};
 		op.snapshot = null;
 		op.detections = [];
 		op.slotResults = [];
@@ -493,14 +505,21 @@ function attachSession(
 		return detectGeneration;
 	}
 
-	function storeBom(view: InspectView) {
-		// Only a passing barcode lookup loads a kit. Model class names do not.
-		if (view.status !== "pass" || !view.kitCode || !view.parts?.length) return;
-		op.bom = {
+	function bomFromView(view: InspectView): BomView | null {
+		if (view.status !== "pass" || !view.kitCode || !view.parts?.length)
+			return null;
+		return {
 			kitCode: view.kitCode,
 			des: view.des,
 			parts: view.parts,
 		};
+	}
+
+	function storeBom(view: InspectView) {
+		// Only a passing barcode lookup loads a kit. Model class names do not.
+		const bom = bomFromView(view);
+		if (!bom) return;
+		op.bom = bom;
 	}
 
 	function dropBom() {
@@ -611,9 +630,9 @@ function attachSession(
 	}
 
 	// Item codes on the loaded job card. None skips the BoM pass in Rust.
-	function activeBomIcs(): string[] | null {
-		const parts = op.bom?.parts ?? [];
-		if (!op.bom || parts.length === 0) return null;
+	function icsFromBom(bom: BomView | null | undefined): string[] {
+		const parts = bom?.parts ?? [];
+		if (!bom || parts.length === 0) return [];
 		const seen = new Set<string>();
 		const ics: string[] = [];
 		for (const part of parts) {
@@ -622,7 +641,22 @@ function attachSession(
 			seen.add(ic);
 			ics.push(ic);
 		}
+		return ics;
+	}
+
+	function activeBomIcs(): string[] | null {
+		const ics = icsFromBom(op.bom);
 		return ics.length > 0 ? ics : null;
+	}
+
+	function slotBomIcsPayload(): Record<string, string[]> | null {
+		const entries = Object.entries(slotViews);
+		if (entries.length === 0) return null;
+		const payload: Record<string, string[]> = {};
+		for (const [slotKey, entry] of entries) {
+			payload[slotKey] = icsFromBom(entry.bom);
+		}
+		return payload;
 	}
 
 	async function requestDetections(
@@ -637,6 +671,7 @@ function attachSession(
 				image: image?.trim() ? image : null,
 				captureReferences,
 				activeBomIcs: activeBomIcs(),
+				slotBomIcs: slotBomIcsPayload(),
 				ignoreDetectRois: !op.admin && op.fullFrameMode,
 			});
 		}
@@ -697,10 +732,13 @@ function attachSession(
 		slot = 1,
 		detectionsOverride?: Detection[],
 		noteSlot = false,
+		viewOverride?: InspectView,
+		bomOverride?: BomView | null,
 	) {
 		if (op.testMode) return;
-		const view = op.result;
+		const view = viewOverride ?? op.result;
 		if (!view || (view.status !== "pass" && view.status !== "fail")) return;
+		const activeBom = bomOverride !== undefined ? bomOverride : op.bom;
 		const detections = includeDetection
 			? (detectionsOverride ?? op.detections).slice()
 			: [];
@@ -716,7 +754,9 @@ function attachSession(
 				includeDetection && !detectFailed ? detectionCounts(detections) : null;
 			const parts = view.parts ?? [];
 			const bomLoaded =
-				!!op.bom && parts.length > 0 && op.bom.kitCode === (view.kitCode ?? "");
+				!!activeBom &&
+				parts.length > 0 &&
+				activeBom.kitCode === (view.kitCode ?? "");
 			const passed = includeDetection
 				? inspectionVerdict({
 						status: view.status,
@@ -835,6 +875,7 @@ function attachSession(
 	}
 
 	async function applyLookup(view: InspectView) {
+		slotViews = {};
 		op.result = view;
 		if (view.status === "pass") {
 			storeBom(view);
@@ -860,6 +901,23 @@ function attachSession(
 	}
 
 	function unexpectedIcs(): string[] {
+		if (op.slotResults.length > 0) {
+			const seen = new Set<string>();
+			const all: string[] = [];
+			for (const panel of op.slotResults) {
+				const panelBom = panel.bom !== undefined ? panel.bom : op.bom;
+				const parts = panelBom?.parts ?? [];
+				if (!panelBom || parts.length === 0) continue;
+				for (const ic of inventoryCodesOutsideBom(
+					partsOutsideBom(panel.detections, parts, {}),
+				)) {
+					if (seen.has(ic)) continue;
+					seen.add(ic);
+					all.push(ic);
+				}
+			}
+			return all;
+		}
 		const parts = op.bom?.parts ?? [];
 		if (!op.bom || parts.length === 0) return [];
 		return inventoryCodesOutsideBom(partsOutsideBom(op.detections, parts, {}));
@@ -915,9 +973,23 @@ function attachSession(
 			!!op.bom &&
 			parts.length > 0 &&
 			op.bom.kitCode === (viewAtStart?.kitCode ?? "");
-		const panels = panelsForSlots(op.slotResults, bomLoaded);
+		const anySlotBomLoaded = op.slotResults.some((panel) => {
+			const panelBom = panel.bom !== undefined ? panel.bom : op.bom;
+			const panelView = panel.view ?? viewAtStart;
+			return (
+				!!panelBom &&
+				Boolean(panelView?.parts?.length) &&
+				panelBom.kitCode === (panelView?.kitCode ?? "")
+			);
+		});
+		const panels = panelsForSlots(
+			op.slotResults,
+			bomLoaded || anySlotBomLoaded,
+		);
 		if (panels.length > 0) {
 			for (const panel of panels) {
+				const panelView = panel.view ?? viewAtStart;
+				const panelBom = panel.bom !== undefined ? panel.bom : op.bom;
 				await recordResult(
 					image,
 					true,
@@ -925,6 +997,8 @@ function attachSession(
 					panel.slot,
 					panel.detections,
 					true,
+					panelView ?? undefined,
+					panelBom,
 				);
 			}
 			return;
@@ -1031,7 +1105,7 @@ function attachSession(
 			const bomParts = op.bom?.parts ?? [];
 			if (generation !== detectGeneration || !pageAlive) return;
 			if (Array.isArray(payload)) {
-				const parsed: { slot: number; detections: Detection[] }[] = [];
+				const parsed: OperatorState["slotResults"] = [];
 				const flat: Detection[] = [];
 				let skipped = 0;
 				let checked = false;
@@ -1046,12 +1120,18 @@ function attachSession(
 						modelClassList(entry.classes),
 					);
 					if (generation !== detectGeneration || !pageAlive) return;
+					const slotMeta = slotViews[slot];
+					const slotBomParts = (slotMeta ? slotMeta.bom : op.bom)?.parts ?? [];
 					const tagged = assignResiduals(
 						composed.detections,
-						bomParts,
+						slotBomParts,
 						tolerances,
 					);
-					parsed.push({ slot, detections: tagged });
+					parsed.push({
+						slot,
+						detections: tagged,
+						...(slotMeta ? { view: slotMeta.view, bom: slotMeta.bom } : {}),
+					});
 					flat.push(...tagged);
 					if (composed.checked) {
 						checked = true;
@@ -1146,21 +1226,15 @@ function attachSession(
 		return typeof Detector === "function" ? Detector : null;
 	}
 
-	function asBarcodeRoi(value: unknown): BarcodeRoi | null {
-		if (!value || typeof value !== "object") return null;
-		const row = value as BarcodeRoi;
-		const nums = [row.x, row.y, row.width, row.height];
-		if (!nums.every((n) => typeof n === "number" && Number.isFinite(n)))
-			return null;
-		if (row.width <= 0 || row.height <= 0) return null;
-		return { x: row.x, y: row.y, width: row.width, height: row.height };
-	}
-	async function cropBarcodeImage(image: string): Promise<string> {
-		if (!op.barcodeRoi) return image;
+	async function cropBarcodeImage(
+		image: string,
+		roi: BarcodeRoi | null,
+	): Promise<string> {
+		if (!roi) return image;
 		let source: ImageBitmap | null = null;
 		try {
 			source = await createImageBitmap(await (await fetch(image)).blob());
-			const box = pixelBarcodeRoi(op.barcodeRoi, source.width, source.height);
+			const box = pixelBarcodeRoi(roi, source.width, source.height);
 			if (!box) return image;
 			const canvas = document.createElement("canvas");
 			canvas.width = box.width;
@@ -1232,34 +1306,116 @@ function attachSession(
 		}
 	}
 
-	async function decodeCameraImage(preview: string): Promise<RustDecode> {
+	async function decodeCameraImageForSlot(
+		preview: string,
+		slot: number,
+		roi: BarcodeRoi | null,
+	): Promise<RustDecode> {
 		if (preview) {
-			const frame = await cropBarcodeImage(preview);
+			const frame = await cropBarcodeImage(preview, roi);
 			const fromNative = await readNative(frame);
 			if (fromNative) {
-				op.barcodeDecoder = "native";
-				console.info("barcode detector native");
-				writeConsole(`Barcode decoded: ${fromNative} (JS)`);
+				if (slot === 1) op.barcodeDecoder = "native";
+				console.info(`barcode detector native slot ${slot}`);
+				writeConsole(`Barcode slot ${slot} decoded: ${fromNative} (JS)`);
 				return { status: "pass", barcode: fromNative };
 			}
 			const fromZxing = await readZxing(frame);
 			if (fromZxing) {
-				op.barcodeDecoder = "js";
-				console.info("barcode detector zxing");
-				writeConsole(`Barcode decoded: ${fromZxing} (JS)`);
+				if (slot === 1) op.barcodeDecoder = "js";
+				console.info(`barcode detector zxing slot ${slot}`);
+				writeConsole(`Barcode slot ${slot} decoded: ${fromZxing} (JS)`);
 				return { status: "pass", barcode: fromZxing };
 			}
 		}
-		const decoded = await invoke<RustDecode>("decode_barcode");
+		const decoded = await invoke<RustDecode>("decode_barcode", { slot });
 		const code = decodedText(decoded);
 		if (code) {
-			op.barcodeDecoder = "rust";
-			console.info("barcode detector rust");
-			writeConsole(`Barcode decoded: ${code} (backend)`);
-		} else {
+			if (slot === 1) op.barcodeDecoder = "rust";
+			console.info(`barcode detector rust slot ${slot}`);
+			writeConsole(`Barcode slot ${slot} decoded: ${code} (backend)`);
+		} else if (slot === 1) {
 			op.barcodeDecoder = "";
 		}
 		return decoded;
+	}
+
+	async function resolveSecondarySlotViews(
+		primaryCode: string,
+		primaryView: InspectView,
+		preview: string,
+		mixedKits: boolean,
+	): Promise<Record<number, { view: InspectView; bom: BomView | null }>> {
+		if (!op.admin && op.fullFrameMode) return {};
+		const activeSlots = visibleDetectSlots(op.detectRois, false).map(
+			(entry) => entry.slot,
+		);
+		const hasSecondaryBarcode = activeSlots.some(
+			(slot) => slot > 1 && op.barcodeRois[slot - 1] !== null,
+		);
+		if (!hasSecondaryBarcode) return {};
+
+		const primaryBom = bomFromView(primaryView);
+		const primaryKitIc = (primaryView.kitCode ?? "").trim().toUpperCase();
+		const lookupCache = new Map<string, InspectView>([
+			[primaryCode, primaryView],
+		]);
+		const resolved: Record<number, { view: InspectView; bom: BomView | null }> =
+			{};
+
+		for (const slot of activeSlots) {
+			const slotRoi = slot > 1 ? (op.barcodeRois[slot - 1] ?? null) : null;
+			if (!slotRoi) {
+				resolved[slot] = { view: primaryView, bom: primaryBom };
+				continue;
+			}
+			const decoded = await decodeCameraImageForSlot(preview, slot, slotRoi);
+			const slotCode = decodedText(decoded);
+			if (!slotCode) {
+				resolved[slot] = {
+					view: {
+						status: "fail",
+						message: decoded.message || `Slot ${slot}: No code detected`,
+					},
+					bom: null,
+				};
+				continue;
+			}
+			let slotView = lookupCache.get(slotCode);
+			if (!slotView) {
+				try {
+					slotView = await lookupCode(slotCode);
+				} catch (err: unknown) {
+					slotView = {
+						status: "fail",
+						message: invokeError(err, "Request failed"),
+					};
+				}
+				lookupCache.set(slotCode, slotView);
+			}
+			if (slotView.status !== "pass") {
+				resolved[slot] = { view: slotView, bom: null };
+				continue;
+			}
+			if (!mixedKits) {
+				const slotKitIc = (slotView.kitCode ?? "").trim().toUpperCase();
+				if (slotKitIc !== primaryKitIc) {
+					resolved[slot] = {
+						view: {
+							status: "fail",
+							kitCode: slotView.kitCode,
+							jobCard: slotView.jobCard,
+							des: slotView.des,
+							message: `Kit IC mismatch: slot ${slot} is ${slotView.kitCode || "unknown"}, expected ${primaryView.kitCode || "unknown"}.`,
+						},
+						bom: null,
+					};
+					continue;
+				}
+			}
+			resolved[slot] = { view: slotView, bom: bomFromView(slotView) };
+		}
+		return resolved;
 	}
 
 	async function readFrame(index: number): Promise<WatchBody> {
@@ -1494,11 +1650,24 @@ function attachSession(
 			if (!stillWatches(index) || frame.status === "fail") return;
 			noteRawSize(frame);
 			await yieldToPaint();
-			const decoded = await decodeCameraImage(previewImage);
+			const triggerPreview = previewImage;
+			const decoded = await decodeCameraImageForSlot(
+				triggerPreview,
+				1,
+				barcodeRoiForSlot(op.barcodeRois, 1),
+			);
 			const code = decodedText(decoded);
 			if (!stillWatches(index) || !code) return;
 			const view = await lookupCode(code);
 			if (!stillWatches(index) || view.status !== "pass") return;
+			const nextSlotViews = await resolveSecondarySlotViews(
+				code,
+				view,
+				triggerPreview,
+				op.mixedKits,
+			);
+			if (!stillWatches(index)) return;
+			slotViews = nextSlotViews;
 			const kitCode = view.kitCode || code;
 			op.barcode = op.bomSource === "api" ? code : kitCode;
 			op.result = view;
@@ -1517,12 +1686,15 @@ function attachSession(
 		source?: unknown;
 		scanSeconds?: unknown;
 		barcodeScanDisabled?: unknown;
+		mixedKits?: unknown;
 		testMode?: unknown;
 		skipResultSave?: unknown;
 		motionDelayMs?: unknown;
 		metrology?: unknown;
 		detectRoi?: unknown;
 		detectRois?: unknown;
+		barcodeRoi?: unknown;
+		barcodeRois?: unknown;
 		partRules?: unknown;
 		api?: { descriptionPath?: unknown; resultsPath?: unknown } | null;
 		camera?: { index?: unknown; displayFps?: unknown } | null;
@@ -1551,6 +1723,7 @@ function attachSession(
 				else if (op.streamLeft > seconds) op.streamLeft = seconds;
 			}
 			op.barcodeScanDisabled = data.barcodeScanDisabled === true;
+			op.mixedKits = data.mixedKits === true;
 			if (op.barcodeScanDisabled) {
 				stopWatch();
 				void focusJobCard();
@@ -1697,6 +1870,7 @@ function attachSession(
 		try {
 			const data = await readConfig();
 			op.testMode = data.testMode === true;
+			op.mixedKits = data.mixedKits === true;
 		} catch {
 			// A missed read keeps the current mode.
 		}
@@ -1793,7 +1967,9 @@ function attachSession(
 			op.consoleOpen = false;
 			stopLiveDemo(true);
 		}
+		void loadDetectRoi();
 		void loadBarcodeRoi();
+		void loadScan();
 		bomSourceReady = loadBomSource();
 		void loadTestMode();
 		void loadModel();
@@ -1984,8 +2160,7 @@ function attachSession(
 		} finally {
 			capturingRoiStill = false;
 		}
-		if (!pageAlive || !op.admin || gen !== roiCaptureGen || op.snapshot)
-			return;
+		if (!pageAlive || !op.admin || gen !== roiCaptureGen || op.snapshot) return;
 		if (detectSlotNumber(op.detectSlot) === null) return;
 		if (
 			previewResult.status === "fulfilled" &&
@@ -2232,42 +2407,71 @@ function attachSession(
 		op.fullFrameMode = true;
 	}
 
+	function applyBarcodeRois(slots: (BarcodeRoi | null)[]) {
+		const next =
+			slots.length === BARCODE_SLOT_COUNT
+				? slots
+				: parseBarcodeRois(slots, null);
+		op.barcodeRois = next;
+		op.barcodeRoi = next[0];
+	}
+
 	async function loadBarcodeRoi() {
 		try {
-			const config = await invoke<{ barcodeRoi?: unknown }>(
-				"load_local_config",
-			);
-			op.barcodeRoi = asBarcodeRoi(config.barcodeRoi);
+			const config = await invoke<{
+				barcodeRois?: unknown;
+				barcodeRoi?: unknown;
+			}>("load_local_config");
+			applyBarcodeRois(parseBarcodeRois(config.barcodeRois, config.barcodeRoi));
 		} catch {
 			// A missed read keeps the current barcode region.
 		}
 	}
 
-	function roundBarcodeRoi(roi: BarcodeRoi): BarcodeRoi {
-		const round = (value: number) => Math.round(value * 10000) / 10000;
-		return {
-			x: round(roi.x),
-			y: round(roi.y),
-			width: round(roi.width),
-			height: round(roi.height),
-		};
-	}
-
 	async function saveBarcodeRoi(roi: BarcodeRoi | null) {
 		if (!op.admin) return;
+		const slot = detectSlotNumber(op.detectSlot);
+		if (slot === null) {
+			op.roiMessage = "Choose a slot from 1 to 6.";
+			op.draftMark = null;
+			return;
+		}
 		op.savingBarcodeRoi = true;
 		op.roiMessage = "";
 		try {
 			const config = await invoke<Record<string, unknown>>("load_local_config");
-			config.barcodeRoi = roi ? roundBarcodeRoi(roi) : null;
+			const detectSlots = parseDetectRois(config.detectRois, config.detectRoi);
+			const barcodeSlots = parseBarcodeRois(
+				config.barcodeRois,
+				config.barcodeRoi,
+			);
+			const next = roi ? roundBarcodeRoi(roi) : null;
+			if (next) {
+				const warning = validateBarcodeRoiForSlot(slot, next, detectSlots);
+				if (warning) {
+					op.draftMark = null;
+					roiDrag = null;
+					op.roiMessage = warning;
+					return;
+				}
+			}
+			const stored = barcodeSlots.map((item, index) =>
+				index === slot - 1 ? next : item,
+			);
+			config.barcodeRois = stored;
+			config.barcodeRoi = stored[0];
 			await invoke("save_local_config", { config });
-			op.barcodeRoi = asBarcodeRoi(config.barcodeRoi);
+			applyBarcodeRois(stored);
 			op.draftMark = null;
 			op.barcodeDrawing = false;
 			roiDrag = null;
-			op.roiMessage = op.barcodeRoi
-				? "Saved. Barcode decode uses this region."
-				: "Saved. Barcode decode uses the full frame.";
+			op.roiMessage = next
+				? slot === 1
+					? "Saved barcode slot 1 (trigger)."
+					: `Saved barcode slot ${slot}.`
+				: slot === 1
+					? "Cleared barcode slot 1. Trigger decode uses the full frame."
+					: `Cleared barcode slot ${slot}. Falls back to slot 1.`;
 		} catch (err: unknown) {
 			op.roiMessage = invokeError(err, "Could not save the barcode ROI");
 		} finally {
@@ -2280,6 +2484,15 @@ function attachSession(
 		if (op.barcodeDrawing) {
 			cancelBarcodeDraw();
 			op.roiMessage = "";
+			return;
+		}
+		const slot = detectSlotNumber(op.detectSlot);
+		if (slot === null) {
+			op.roiMessage = "Choose a slot from 1 to 6.";
+			return;
+		}
+		if (slot > 1 && !op.detectRois[slot - 1]) {
+			op.roiMessage = `Set detection ROI for slot ${slot} first. Barcode ROI ${slot} must be inside detection ROI ${slot}.`;
 			return;
 		}
 		if (op.snapshot) {
@@ -2299,11 +2512,13 @@ function attachSession(
 
 	function clearBarcodeRoi() {
 		if (!op.admin || op.savingBarcodeRoi) return;
+		if (detectSlotNumber(op.detectSlot) === null) return;
 		cancelBarcodeDraw();
 		void saveBarcodeRoi(null);
 	}
 
 	function applyClearedSlotResults(clearedSlot: number) {
+		delete slotViews[clearedSlot];
 		if (op.slotResults.length === 0) {
 			if (!op.detectRois.some((roi) => roi !== null)) op.detections = [];
 			return;
@@ -2781,21 +2996,35 @@ function attachSession(
 			if (!pageAlive) return;
 			noteRawSize(frame);
 			await yieldToPaint();
-			const decoded = await decodeCameraImage(previewImage);
+			const triggerPreview = previewImage;
+			const decoded = await decodeCameraImageForSlot(
+				triggerPreview,
+				1,
+				barcodeRoiForSlot(op.barcodeRois, 1),
+			);
 			if (!pageAlive) return;
 			const code = decodedText(decoded);
 			if (!code) {
+				slotViews = {};
 				op.result = {
 					status: "fail",
 					message: decoded.message || "No code detected",
 				};
-				void recordResult(previewImage || null, false);
+				void recordResult(triggerPreview || null, false);
 				return;
 			}
 			const view = await lookupCode(code);
 			if (!pageAlive) return;
-			op.result = view;
 			if (view.status === "pass") {
+				const nextSlotViews = await resolveSecondarySlotViews(
+					code,
+					view,
+					triggerPreview,
+					op.mixedKits,
+				);
+				if (!pageAlive) return;
+				slotViews = nextSlotViews;
+				op.result = view;
 				const kitCode = view.kitCode || code;
 				op.barcode = op.bomSource === "api" ? code : kitCode;
 				storeBom(view);
@@ -2803,9 +3032,11 @@ function attachSession(
 				const generation = holdPreviewStill(kitCode);
 				await detectAfterSettle(generation);
 			} else {
+				slotViews = {};
+				op.result = view;
 				op.barcode = code;
 				dropBom();
-				void recordResult(previewImage || null, false);
+				void recordResult(triggerPreview || null, false);
 			}
 		} catch (err: unknown) {
 			op.result = {

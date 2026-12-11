@@ -3,6 +3,14 @@
 // biome-ignore-all lint/correctness/noUnusedImports: Biome 2.4 does not treat Svelte template references as uses
 
 import { flushSync, onDestroy, onMount, tick } from "svelte";
+import {
+	BARCODE_SLOT_COUNT,
+	BARCODE_SLOT_NUMBERS,
+	type BarcodeRoi,
+	emptyBarcodeRois,
+	parseBarcodeRois,
+	validateBarcodeRoiForSlot,
+} from "$lib/barcode-rois";
 import ClassPicker from "$lib/ClassPicker.svelte";
 import {
 	activateCamera,
@@ -63,7 +71,6 @@ const SECTION_KEY = "ls-vision-settings-section";
 const DEFAULT_SQL_DRIVER = "ODBC Driver 18 for SQL Server";
 
 type SettingsSection = "camera" | "capture" | "training" | "parts" | "database";
-type BarcodeRoi = { x: number; y: number; width: number; height: number };
 
 const sectionOn =
 	"flex w-full flex-col items-center gap-1 border border-blue-500 bg-neutral-800 px-1 py-2 text-[10px] font-semibold uppercase tracking-wide text-neutral-100";
@@ -91,6 +98,7 @@ let erpNotice = "";
 let savingErp = false;
 let scanSeconds = 8;
 let barcodeScanDisabled = false;
+let mixedKits = false;
 let motionDelayMs = 400;
 let scanNotice = "";
 let savingScan = false;
@@ -121,6 +129,8 @@ let roiH: number | null = null;
 let roiNotice = "";
 let savingRoi = false;
 let barcodeRoi: BarcodeRoi | null = null;
+let barcodeSlot = "1";
+let barcodeSlots: (BarcodeRoi | null)[] = emptyBarcodeRois();
 let barcodeX: number | null = null;
 let barcodeY: number | null = null;
 let barcodeW: number | null = null;
@@ -472,17 +482,39 @@ function readRoiFields(): DetectRoi | null {
 	return next;
 }
 
-function asBarcodeRoi(value: unknown): BarcodeRoi | null {
-	if (!value || typeof value !== "object") return null;
-	const row = value as Record<string, unknown>;
-	const x = Number(row.x);
-	const y = Number(row.y);
-	const width = Number(row.width);
-	const height = Number(row.height);
-	if (![x, y, width, height].every((part) => Number.isFinite(part)))
-		return null;
-	if (width <= 0 || height <= 0) return null;
-	return { x, y, width, height };
+function showBarcodeSlot() {
+	const index = Number(barcodeSlot);
+	if (!Number.isInteger(index) || index < 1 || index > BARCODE_SLOT_COUNT) {
+		fillBarcodeRoi(null);
+		return;
+	}
+	fillBarcodeRoi(barcodeSlots[index - 1] ?? null);
+}
+
+function selectBarcodeSlot(slot: number) {
+	barcodeSlot = String(slot);
+	barcodeNotice = "";
+	showBarcodeSlot();
+}
+
+function onBarcodeSlotChange(event: Event) {
+	const target = event.currentTarget;
+	if (!(target instanceof HTMLSelectElement)) return;
+	barcodeSlot = target.value;
+	barcodeNotice = "";
+	showBarcodeSlot();
+}
+
+function barcodeSlotSquareClass(
+	slot: number,
+	box: BarcodeRoi | null,
+	selected: boolean,
+): string {
+	const ring = selected ? " ring-2 ring-white" : "";
+	if (!box) return `border-neutral-700 bg-neutral-800 text-neutral-500${ring}`;
+	if (slot === 1)
+		return `border-emerald-400 bg-emerald-500 text-neutral-950${ring}`;
+	return `border-cyan-400 bg-cyan-500 text-neutral-950${ring}`;
 }
 
 function fillBarcodeRoi(value: BarcodeRoi | null) {
@@ -1399,11 +1431,16 @@ function readMarkerProgress(
 ): { downloaded: number; total: number | null } | null {
 	if (!payload || typeof payload !== "object") return null;
 	const record = payload as Record<string, unknown>;
-	if (typeof record.downloaded !== "number" || !Number.isFinite(record.downloaded)) {
+	if (
+		typeof record.downloaded !== "number" ||
+		!Number.isFinite(record.downloaded)
+	) {
 		return null;
 	}
 	const total =
-		typeof record.total === "number" && Number.isFinite(record.total) && record.total > 0
+		typeof record.total === "number" &&
+		Number.isFinite(record.total) &&
+		record.total > 0
 			? record.total
 			: null;
 	return { downloaded: record.downloaded, total };
@@ -1462,14 +1499,17 @@ async function downloadMarkerModel(item: MarkerModelItem) {
 	stopMarkerProgress();
 	try {
 		const { listen } = await import("@tauri-apps/api/event");
-		stopMarkerProgressListen = await listen("marker-download-progress", (event) => {
-			const progress = readMarkerProgress(event.payload);
-			if (!progress) return;
-			markerDownloadDone = progress.downloaded;
-			if (progress.total !== null) {
-				markerDownloadTotal = progress.total;
-			}
-		});
+		stopMarkerProgressListen = await listen(
+			"marker-download-progress",
+			(event) => {
+				const progress = readMarkerProgress(event.payload);
+				if (!progress) return;
+				markerDownloadDone = progress.downloaded;
+				if (progress.total !== null) {
+					markerDownloadTotal = progress.total;
+				}
+			},
+		);
 	} catch {
 		stopMarkerProgressListen = null;
 	}
@@ -1664,7 +1704,8 @@ async function withExtractProgress(work: () => Promise<void>): Promise<void> {
 function readCatalogueWarnings(data: Record<string, unknown>): string[] {
 	if (!Array.isArray(data.warnings)) return [];
 	return data.warnings.filter(
-		(entry): entry is string => typeof entry === "string" && entry.trim().length > 0,
+		(entry): entry is string =>
+			typeof entry === "string" && entry.trim().length > 0,
 	);
 }
 
@@ -1856,6 +1897,7 @@ async function loadScan() {
 		const seconds = Number(data.scanSeconds);
 		if (Number.isInteger(seconds)) scanSeconds = seconds;
 		barcodeScanDisabled = data.barcodeScanDisabled === true;
+		mixedKits = data.mixedKits === true;
 		motionDelayMs = readMotionDelayMs(data.motionDelayMs);
 	} catch (err: unknown) {
 		scanNotice = invokeError(err, "Could not load the scan interval");
@@ -1939,7 +1981,8 @@ async function loadRoi() {
 		const data = await loadDocument();
 		roiSlots = parseDetectRois(data.detectRois, data.detectRoi);
 		showRoiSlot();
-		fillBarcodeRoi(asBarcodeRoi(data.barcodeRoi));
+		barcodeSlots = parseBarcodeRois(data.barcodeRois, data.barcodeRoi);
+		showBarcodeSlot();
 	} catch (err: unknown) {
 		roiNotice = invokeError(err, "Could not load the ROI");
 	}
@@ -2025,15 +2068,18 @@ async function saveScan() {
 		return;
 	}
 	const disabled = barcodeScanDisabled;
+	const mixed = mixedKits;
 	try {
 		const current = await loadDocument();
 		current.scanSeconds = seconds;
 		current.barcodeScanDisabled = disabled;
+		current.mixedKits = mixed;
 		current.motionDelayMs = delay;
 		const saved = await storeDocument(current);
 		const stored = Number(saved.scanSeconds);
 		if (Number.isInteger(stored)) scanSeconds = stored;
 		barcodeScanDisabled = saved.barcodeScanDisabled === true;
+		mixedKits = saved.mixedKits === true;
 		motionDelayMs = readMotionDelayMs(saved.motionDelayMs);
 		scanNotice = "Saved";
 	} catch (err: unknown) {
@@ -2186,14 +2232,38 @@ function clearRoi() {
 }
 
 async function postBarcodeRoi(next: BarcodeRoi | null) {
+	const index = Number(barcodeSlot);
+	if (!Number.isInteger(index) || index < 1 || index > BARCODE_SLOT_COUNT) {
+		barcodeNotice = "Choose a slot.";
+		return;
+	}
 	savingBarcodeRoi = true;
 	barcodeNotice = "";
 	try {
-		const current = await loadDocument();
-		current.barcodeRoi = next;
-		await storeDocument(current);
-		fillBarcodeRoi(asBarcodeRoi(next));
-		barcodeNotice = "Saved";
+		await enqueueRoi(async () => {
+			const current = await loadDocument();
+			const detectSlots = parseDetectRois(
+				current.detectRois,
+				current.detectRoi,
+			);
+			const slots = parseBarcodeRois(current.barcodeRois, current.barcodeRoi);
+			if (next) {
+				const warning = validateBarcodeRoiForSlot(index, next, detectSlots);
+				if (warning) {
+					barcodeNotice = warning;
+					return;
+				}
+			}
+			const stored = slots.map((item, itemIndex) =>
+				itemIndex === index - 1 ? next : item,
+			);
+			current.barcodeRois = stored;
+			current.barcodeRoi = stored[0];
+			await storeDocument(current);
+			barcodeSlots = stored;
+			showBarcodeSlot();
+			barcodeNotice = "Saved";
+		});
 	} catch (err: unknown) {
 		barcodeNotice = invokeError(err, "Could not save the barcode ROI");
 	} finally {
@@ -2201,7 +2271,24 @@ async function postBarcodeRoi(next: BarcodeRoi | null) {
 	}
 }
 
+function barcodeFieldsEmpty(): boolean {
+	return (
+		barcodeX === null &&
+		barcodeY === null &&
+		barcodeW === null &&
+		barcodeH === null
+	);
+}
+
 function saveBarcodeRoi() {
+	if (!barcodeSlot) {
+		barcodeNotice = "Choose a slot.";
+		return;
+	}
+	if (barcodeFieldsEmpty()) {
+		void postBarcodeRoi(null);
+		return;
+	}
 	const next = readBarcodeFields();
 	if (!next) {
 		barcodeNotice =
@@ -4236,10 +4323,20 @@ onDestroy(() => {
 									/>
 									Disable
 								</label>
+								<label class="flex items-center gap-3 text-sm font-medium text-neutral-100">
+									<input
+										type="checkbox"
+										class="h-5 w-5 accent-blue-500"
+										bind:checked={mixedKits}
+										disabled={savingScan}
+									/>
+									Mixed kits
+								</label>
 								<p class="text-sm text-neutral-400">
 									How often the live feed checks for a barcode. The default is 8 seconds.
 									Disable stops the camera barcode read. The operator page then focuses the job card field so a code can be typed. Enter loads that job card and runs detection.
 									Motion delay is how long detection waits after a barcode or a typed job card is accepted. The default is 400. The frozen frame stays as it is.
+									Mixed kits off requires every kit on the bench to share the same kit IC. Turn Mixed kits on to pull and check each slot's own BoM from its barcode ROI.
 								</p>
 							</fieldset>
 							<button
@@ -4264,13 +4361,52 @@ onDestroy(() => {
 								<legend class="text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
 									Barcode
 								</legend>
+								<div class="flex items-center gap-1" role="group" aria-label="Barcode slots">
+									{#each BARCODE_SLOT_NUMBERS as slot (slot)}
+										{@const box = barcodeSlots[slot - 1]}
+										<button
+											type="button"
+											class="inline-flex h-9 w-9 cursor-pointer items-center justify-center border text-sm font-semibold {barcodeSlotSquareClass(
+												slot,
+												box,
+												Number(barcodeSlot) === slot,
+											)}"
+											aria-pressed={Number(barcodeSlot) === slot}
+											aria-label="Barcode slot {slot}"
+											on:click={() => selectBarcodeSlot(slot)}
+										>
+											{slot}
+										</button>
+									{/each}
+								</div>
 								<p class="text-sm text-neutral-400">
-									{#if barcodeRoi}
-										Barcode decode uses this region of the image.
+									Green is slot 1 (trigger). Cyan is slots 2–6. Grey is unset (slots 2–6 fall back to slot 1).
+								</p>
+								<label class="flex w-28 flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">
+									Slot
+									<select
+										class="border border-neutral-600 bg-neutral-950 px-3 py-2 font-mono text-base font-medium normal-case tracking-normal text-neutral-100"
+										value={barcodeSlot}
+										on:change={onBarcodeSlotChange}
+									>
+										{#each BARCODE_SLOT_NUMBERS as slot (slot)}
+											<option value={String(slot)}>{slot}</option>
+										{/each}
+									</select>
+								</label>
+								<p class="text-sm text-neutral-400">
+									{#if Number(barcodeSlot) === 1}
+										{#if barcodeRoi}
+											Slot 1 triggers detection and full-frame ` mode from this region.
+										{:else}
+											Slot 1 has no region saved. Trigger decode uses the full frame.
+										{/if}
+									{:else if barcodeRoi}
+										Slot {barcodeSlot} reads its job card inside detection ROI {barcodeSlot}.
 									{:else}
-										No region saved. Barcode decode uses the full frame.
+										Slot {barcodeSlot} is unset and falls back to slot 1. Slots 2–6 must stay inside their matching detection ROI.
 									{/if}
-									On the operator page, use Set barcode ROI to draw it on the live feed.
+									On the operator page, pick a slot and use Set barcode ROI to draw it on the live feed.
 								</p>
 								<div class="grid grid-cols-2 gap-3 sm:grid-cols-4 xl:grid-cols-2">
 									<label class="flex flex-col gap-1 text-[11px] font-semibold uppercase tracking-widest text-neutral-400">

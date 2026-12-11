@@ -3,6 +3,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { onMount } from "svelte";
+import { barcodeSlotColor } from "$lib/barcode-rois";
 import {
 	type CropRoi,
 	readCameraScale,
@@ -58,7 +59,7 @@ import { type LiveDemoBox, useOperator } from "$lib/stores/operator";
 const PREVIEW_CHANNEL = "ls-vision-camera-preview";
 
 const {
-	barcodeOverlay,
+	barcodeOverlays,
 	cameraFeedOn,
 	camerasMissing,
 	onRoiPointerDown,
@@ -191,6 +192,20 @@ function paneProjection(
 	return { scale, originX, originY };
 }
 
+function slotBomParts(
+	slot: number | undefined,
+	slotResults: { slot: number; bom?: { parts: { ic: string }[] } | null }[],
+	defaultBom: { parts: { ic: string }[] } | null,
+): { ic: string }[] | null {
+	if (slot !== undefined) {
+		const panel = slotResults.find((item) => item.slot === slot);
+		if (panel && panel.bom !== undefined) {
+			return panel.bom?.parts ?? null;
+		}
+	}
+	return defaultBom?.parts ?? null;
+}
+
 function detectionMarks(
 	snapshot: SnapshotView | null,
 	paneWidth: number,
@@ -199,6 +214,8 @@ function detectionMarks(
 	frameHeight: number,
 	detections: Detection[],
 	bomParts: { ic: string }[] | null,
+	slotResults: { slot: number; bom?: { parts: { ic: string }[] } | null }[],
+	defaultBom: { parts: { ic: string }[] } | null,
 	admin: boolean,
 	hoverKey: string,
 ): DetectionMark[] {
@@ -206,18 +223,15 @@ function detectionMarks(
 	// so the stroke and the label font do not grow when the still is scaled.
 	if (!snapshot || paneWidth < 1 || paneHeight < 1 || detections.length === 0)
 		return [];
-	const proj = paneProjection(
-		paneWidth,
-		paneHeight,
-		frameWidth,
-		frameHeight,
-	);
+	const proj = paneProjection(paneWidth, paneHeight, frameWidth, frameHeight);
 	if (!proj) return [];
 	const { scale, originX, originY } = proj;
 	const imageRight = originX + paneWidth * scale;
 	const imageBottom = originY + paneHeight * scale;
 	const marks: DetectionMark[] = [];
-	const known = bomParts ? new Set(bomParts.map((part) => part.ic)) : null;
+	const fallbackKnown = bomParts
+		? new Set(bomParts.map((part) => part.ic))
+		: null;
 	const ordered = [...detections].sort((a, b) => a.confidence - b.confidence);
 	for (const [index, item] of ordered.entries()) {
 		// Operators do not see a child that a matching rule already used.
@@ -320,6 +334,13 @@ function detectionMarks(
 				)
 			: [];
 		const tint = item.slot ? slotColor(item.slot).stroke : "";
+		const slotParts =
+			item.slot !== undefined
+				? slotBomParts(item.slot, slotResults, defaultBom)
+				: bomParts;
+		const known = slotParts
+			? new Set(slotParts.map((part) => part.ic))
+			: fallbackKnown;
 		marks.push({
 			key,
 			ic: item.ic,
@@ -409,12 +430,7 @@ function liveDemoMarks(
 		boxes.length === 0
 	)
 		return [];
-	const proj = paneProjection(
-		paneWidth,
-		paneHeight,
-		frameWidth,
-		frameHeight,
-	);
+	const proj = paneProjection(paneWidth, paneHeight, frameWidth, frameHeight);
 	if (!proj) return [];
 	const { scale, originX, originY } = proj;
 	const imageRight = originX + paneWidth * scale;
@@ -582,27 +598,33 @@ $: extraParts =
 		? 0
 		: $operator.slotResults.length > 0
 			? $operator.slotResults.reduce((max, slot) => {
+					const parts =
+						(slot.bom !== undefined ? slot.bom : $operator.bom)?.parts ?? [];
+					if (parts.length === 0) return max;
 					return Math.max(
 						max,
-						extraPartCount(bannerParts, detectionCounts(slot.detections)),
+						extraPartCount(parts, detectionCounts(slot.detections)),
 					);
 				}, 0)
 			: extraPartCount(bannerParts, bannerCounts);
 $: wrongParts =
 	$operator.detectState === "done" &&
 	($operator.slotResults.length > 0
-		? $operator.slotResults.some((slot) =>
-				hasUnexpected(slot.detections, bannerParts),
-			)
+		? $operator.slotResults.some((slot) => {
+				const parts =
+					(slot.bom !== undefined ? slot.bom : $operator.bom)?.parts ?? [];
+				return hasUnexpected(slot.detections, parts);
+			})
 		: hasUnexpected($operator.detections, bannerParts));
 $: draftSlot = slotColor($operator.detectSlot);
+$: draftBarcodeColor = barcodeSlotColor($operator.detectSlot || 1);
 $: draftStyle = $operator.draftMark
 	? `left:${$operator.draftMark.left}px;top:${$operator.draftMark.top}px;width:${$operator.draftMark.width}px;height:${$operator.draftMark.height}px;box-sizing:border-box;border:${
 			$operator.barcodeDrawing
-				? "3px dotted #fde68a"
+				? `3px dotted ${draftBarcodeColor}`
 				: `3px solid ${draftSlot.bright}`
 		};background:${
-			$operator.barcodeDrawing ? "rgba(253,230,138,0.2)" : draftSlot.fill
+			$operator.barcodeDrawing ? "rgba(52,211,153,0.16)" : draftSlot.fill
 		};box-shadow:0 0 0 1px #0a0a0a;`
 	: "";
 $: bannerCount = (wrongParts ? 1 : 0) + (extraParts > 0 ? 1 : 0);
@@ -622,6 +644,8 @@ $: hitMarks = detectionMarks(
 	$operator.frameHeight,
 	overlayBoxes,
 	$operator.bom?.parts ?? null,
+	$operator.slotResults,
+	$operator.bom,
 	$operator.admin,
 	"",
 );
@@ -634,6 +658,8 @@ $: snapshotMarks = detectionMarks(
 	$operator.frameHeight,
 	overlayBoxes,
 	$operator.bom?.parts ?? null,
+	$operator.slotResults,
+	$operator.bom,
 	$operator.admin,
 	$operator.detectState === "done" ? hoveredKey : "",
 );
@@ -869,23 +895,39 @@ $: if (hoverStatus && hoverStatus !== loggedHover) {
 					{/if}
 				{/if}
 				{#if !$operator.snapshot && !$operator.liveDemo && !$operator.drawing && !$operator.barcodeDrawing && $cameraFeedOn && $operator.paneWidth > 0 && $operator.paneHeight > 0}
-					{@const box = $barcodeOverlay}
-					{#if box}
+					{#if $barcodeOverlays.length > 0}
 						<svg
 							class="pointer-events-none absolute inset-0 z-10 h-full w-full"
 							viewBox="0 0 {$operator.paneWidth} {$operator.paneHeight}"
 							preserveAspectRatio="xMidYMid meet"
 						>
-							<rect
-								x={box.x}
-								y={box.y}
-								width={box.width}
-								height={box.height}
-								fill="none"
-								stroke="#67e8f9"
-								stroke-width="2"
-								vector-effect="non-scaling-stroke"
-							/>
+							{#each $barcodeOverlays as item (item.slot)}
+								{@const stroke = barcodeSlotColor(item.slot)}
+								<rect
+									x={item.roi.x}
+									y={item.roi.y}
+									width={item.roi.width}
+									height={item.roi.height}
+									fill="none"
+									{stroke}
+									stroke-width="2"
+									stroke-dasharray="2 4"
+									stroke-linecap="round"
+									vector-effect="non-scaling-stroke"
+								/>
+								<rect x={item.roi.x} y={item.roi.y} width="16" height="14" fill={stroke} />
+								<text
+									x={item.roi.x + 8}
+									y={item.roi.y + 11}
+									fill="#0a0a0a"
+									font-size="10"
+									font-family="ui-monospace, monospace"
+									font-weight="700"
+									text-anchor="middle"
+								>
+									{item.slot}
+								</text>
+							{/each}
 						</svg>
 					{/if}
 				{/if}
@@ -1175,7 +1217,7 @@ $: if (hoverStatus && hoverStatus !== loggedHover) {
 			></div>
 			<p class="pointer-events-none absolute left-3 top-3 z-40 bg-neutral-950/80 px-3 py-2 text-sm text-amber-200">
 				{$operator.barcodeDrawing
-					? "Drag a rectangle on the camera."
+					? `Drag a rectangle for barcode slot ${$operator.detectSlot}.`
 					: `Drag a rectangle for slot ${$operator.detectSlot}.`}
 			</p>
 			{#if $operator.draftMark}

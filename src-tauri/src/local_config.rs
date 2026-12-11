@@ -256,6 +256,8 @@ fn default_config() -> Value {
             }
         }
     });
+    config["barcodeRois"] = serde_json::json!([null, null, null, null, null, null]);
+    config["mixedKits"] = Value::Bool(false);
     config["marker"] = serde_json::json!({
         "baseUrl": "http://marker:8080",
         "key": ""
